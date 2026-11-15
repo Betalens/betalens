@@ -29,6 +29,8 @@ import numpy as np
 import pandas as pd
 
 from betalens.factor.config import resolve_preprocessing_options
+from betalens.factor.plugins import resolve_mining_config
+from betalens.paths import resolve_path
 from betalens.factor.mining_audit import (
     FactorMiningResult,
     MiningResult,
@@ -397,21 +399,7 @@ def _import_spec(
     params: Mapping[str, Any],
     preprocessing: Mapping[str, Any] | None = None,
 ) -> MiningSpec:
-    try:
-        module = importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        if exc.name != module_name or "." in module_name:
-            raise
-        factor_root = Path(__file__).resolve().parents[2] / "betalens-factor"
-        matches = list(factor_root.rglob(f"{module_name}.py")) if factor_root.exists() else []
-        if len(matches) != 1:
-            raise ModuleNotFoundError(
-                f"cannot uniquely resolve mining module {module_name!r}; matches={len(matches)}"
-            ) from exc
-        module_directory = str(matches[0].parent)
-        if module_directory not in sys.path:
-            sys.path.insert(0, module_directory)
-        module = importlib.import_module(module_name)
+    module = importlib.import_module(module_name)
     factory = getattr(module, "make_mining_spec", None)
     if factory is None:
         raise AttributeError(f"{module_name} must expose make_mining_spec(params)")
@@ -2192,75 +2180,8 @@ def _grid_specs(
     return search_space, specs
 
 
-def _alpha_generation_options(parameters_config: Mapping[str, Any]) -> dict[str, Any]:
-    config = dict(parameters_config.get("alpha101_parameter_generation") or {})
-    allowed = {"range_multiplier", "max_dimensions", "type_limits"}
-    unknown = sorted(set(config) - allowed)
-    if unknown:
-        raise ValueError(f"unknown alpha101_parameter_generation options: {unknown}")
-    if float(config.get("range_multiplier", 10)) <= 1:
-        raise ValueError("alpha101_parameter_generation.range_multiplier must be > 1")
-    if int(config.get("max_dimensions", 5)) < 1:
-        raise ValueError("alpha101_parameter_generation.max_dimensions must be positive")
-    return config
 
 
-def _resolve_alpha_configs(
-    parameters_config: Mapping[str, Any],
-    factors: Any,
-) -> dict[str, Any]:
-    from alpha101_parameters import (
-        aggregate_mining_factors,
-        mining_parameter_limits,
-        mining_parameter_specs,
-    )
-
-    options = _alpha_generation_options(parameters_config)
-    if factors == "all":
-        return aggregate_mining_factors(**options)
-    if isinstance(factors, list):
-        normalized: dict[str, Any] = {}
-        for value in factors:
-            # Compact form: ``factors: [ALPHA3, ALPHA7]``.  Alpha101 has a
-            # single mining adapter, so these entries can use the automatic
-            # parameter-space generator without repeating a full mapping.
-            if isinstance(value, str):
-                factor_id = value.strip().upper()
-                if not factor_id.startswith("ALPHA") or not factor_id[5:].isdigit():
-                    raise ValueError(
-                        "alpha101 factors 列表中的字符串必须是 ALPHA1..ALPHA101"
-                    )
-                normalized[factor_id] = {
-                    "module": "alpha101_mining",
-                    "execution_mode": "precomputed",
-                    "parameters": "auto",
-                }
-                continue
-            if not isinstance(value, Mapping) or not value.get("id"):
-                raise ValueError(
-                    "factors 列表项必须是 Alpha 名称字符串，或包含 id 的配置映射"
-                )
-            factor_id = str(value["id"]).strip().upper()
-            normalized[factor_id] = dict(value)
-        factors = normalized
-    if not isinstance(factors, Mapping):
-        return factors
-    resolved = {}
-    for factor_id, raw in factors.items():
-        factor = dict(raw) if isinstance(raw, Mapping) else raw
-        if (
-            isinstance(factor, Mapping)
-            and str(factor_id).upper().startswith("ALPHA")
-            and str(factor.get("parameters", "")).lower() == "auto"
-        ):
-            number = int(str(factor_id).upper().replace("ALPHA", ""))
-            factor["parameters"] = mining_parameter_specs(number, **options)
-            factor["parameter_limits"] = mining_parameter_limits(
-                number,
-                type_limits=options.get("type_limits"),
-            )
-        resolved[str(factor_id)] = factor
-    return resolved
 
 
 def _selection_reason(status: str) -> str:
@@ -2985,10 +2906,17 @@ def run_mining(parameter_config_path: str | Path, performance_config_path: str |
     """
     parameter_path = Path(parameter_config_path).resolve()
     performance_path = Path(performance_config_path).resolve()
-    factor_directory = parameter_path.parent.parent
-    if str(factor_directory) not in sys.path:
-        sys.path.insert(0, str(factor_directory))
     parameters_config = _load_yaml(parameter_path)
+    search_paths = parameters_config.get("module_search_paths", [])
+    if not isinstance(search_paths, list) or not all(isinstance(p, str) for p in search_paths):
+        raise ValueError("module_search_paths must be a list of YAML-relative directory paths")
+    for directory in reversed(search_paths):
+        resolved = resolve_path(directory, parameter_path.parent)
+        if not resolved.is_dir():
+            raise ValueError(f"Mining module directory does not exist: {resolved}")
+        if str(resolved) not in sys.path:
+            sys.path.insert(0, str(resolved))
+    parameters_config = resolve_mining_config(parameters_config)
     performance = _load_yaml(performance_path)
     _validate_performance_config(performance)
     _validate_search_config(parameters_config)
@@ -3000,23 +2928,7 @@ def run_mining(parameter_config_path: str | Path, performance_config_path: str |
         pass
     if int(parameters_config.get("version", 1)) != 1:
         raise ValueError(f"unsupported mining parameter_space version: {parameters_config.get('version')}")
-    factors = parameters_config.get("factors") or {}
-    if factors == "all" and str(parameters_config.get("factor_class", "")).lower() != "alpha101":
-        raise ValueError("factors: all is currently supported only for alpha101")
-    if str(parameters_config.get("factor_class", "")).lower() == "alpha101":
-        factors = _resolve_alpha_configs(parameters_config, factors)
-    elif isinstance(factors, list):
-        normalized = {}
-        for value in factors:
-            if not isinstance(value, Mapping) or not value.get("id"):
-                raise ValueError(
-                    "非 alpha101 因子的 factors 列表项必须是包含 id 的配置映射；"
-                    "字符串列表无法推断 module"
-                )
-            normalized[str(value["id"])] = dict(value)
-        factors = normalized
-    if not isinstance(factors, Mapping) or not factors:
-        raise ValueError("factors must be a non-empty mapping or `all`")
+    factors = parameters_config["factors"]
     evaluation = dict(parameters_config.get("evaluation") or {})
     span = tuple(evaluation.get("span") or parameters_config.get("span") or ())
     if len(span) != 2 or pd.Timestamp(span[0]) > pd.Timestamp(span[1]):
@@ -3030,14 +2942,12 @@ def run_mining(parameter_config_path: str | Path, performance_config_path: str |
     if direction not in {"maximize", "minimize"}:
         raise ValueError("selection.objective.direction must be maximize or minimize")
     output_value = (performance.get("output") or {}).get("directory", "outputs/mining")
-    output_root = Path(str(output_value))
-    if not output_root.is_absolute():
-        output_root = (performance_path.parent / output_root).resolve()
+    output_root = resolve_path(output_value, performance_path.parent)
     launch_id = f"{datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
     log_config = performance.get("logging") or {}
     level_name = str(log_config.get("level", "INFO")).upper()
-    levels = logging.getLevelNamesMapping()
-    if level_name not in levels:
+    level = logging.getLevelName(level_name)
+    if not isinstance(level, int):
         raise ValueError(f"unsupported logging.level: {level_name}")
     heartbeat_seconds = float(log_config.get("heartbeat_seconds", 30))
     if heartbeat_seconds < 0:
@@ -3055,7 +2965,7 @@ def run_mining(parameter_config_path: str | Path, performance_config_path: str |
             config={"parameter_space": resolved_parameters_config, "performance": performance},
         )
         _configure_mining_logging(
-            task.log_path, levels[level_name],
+            task.log_path, level,
             task_logs=bool(log_config.get("task_logs", True)),
             heartbeat_seconds=heartbeat_seconds,
         )
@@ -3093,6 +3003,7 @@ def run_mining(parameter_config_path: str | Path, performance_config_path: str |
 
 
 __all__ = [
+    "resolve_mining_config",
     "FactorMiningResult",
     "MiningData",
     "MiningResult",

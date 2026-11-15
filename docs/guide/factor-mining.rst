@@ -284,3 +284,12 @@ Rank IC 序列；IC IR 按窗口内逐期 Rank IC 的均值除以样本标准差
 任务原有 SQLite、缓存和审计保留，同时保存源配置与 ``experiment_export.json``。
 显式自定义输出目录保持有效；实验库的相对路径始终按仓库根解析。
 缺少因子适配器依赖时，在搜索前报告具体缺失模块。
+
+
+独立研究适配器
+--------------
+
+``module_search_paths`` 是相对于参数 YAML 的目录列表；模块使用普通 Python 导入，不再扫描仓库父目录。
+``resolve_mining_config(config)`` 通过 ``betalens.mining.config_resolvers`` entry point 展开研究配置。
+Alpha101 的 ``factors: all``、紧凑列表和 ``parameters: auto`` 由研究仓库安装的提供器支持。
+输出目录支持 ``${BETALENS_RUNTIME_DIR}``；其他相对路径仍以对应 YAML 为基准。

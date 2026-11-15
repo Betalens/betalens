@@ -1,160 +1,62 @@
 # Betalens
 
-[![Python Version](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+面向量化研究的 Python 框架：数据查询、因子分析、回测、绩效评价、事件研究、稳健性检验和实验归档。
 
-**Betalens** 是一个面向量化研究的 Python 框架，覆盖数据入库与查询、因子分组、回测、绩效评价、事件研究、稳健性检验，以及浏览器 Dashboard。
+## 安装核心
 
-## 特性
-
-- **Datafeed**：PostgreSQL 数据访问、本地交易日历、行业、指数成分、交易状态。
-- **Factor**：可交易池、单/双/多因子分组、因子预处理、IC/回归/择时统计、参数挖掘。
-- **Backtest**：目标权重到日频净值，整数手成交，停牌状态处理，调仓审计日志。
-- **Analyst**：从回测实例生成指标表、Excel 报告和 plotly 交互 HTML。
-- **EventStudy / Robust**：事件窗口收益分析和 Lucky Factors 风格因子增量检验。
-- **Dashboard**：FastAPI + React/Vite 前端，用浏览器发现因子、配参数、跑回测、下载报告。
-
-## 安装
-
-前置条件：Python 3.10+、PostgreSQL 13+；使用 Dashboard 还需要 Node.js 20.19+。
-
-```powershell
-git clone https://github.com/Janiszzz/betalens.git
-cd betalens
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install -e ".[full]"
-```
-
-数据基础设施独立安装和运行：
+Python 3.10+，推荐 3.11。使用 uv：
 
 ```bash
-python -m pip install -e './betalens-db-manager[files]'
-# 按 infra.env.example 准备仓库外的私有环境文件
-betalens-db-manager --env /private/path/infra.env serve
+git clone https://github.com/Janiszzz/betalens.git
+cd betalens
+uv sync --python 3.11 --extra full --extra test --extra docs
+uv run python -c "import betalens; print(betalens.__version__)"
 ```
 
-浏览器访问 `http://127.0.0.1:8010`，先查看结构计划并初始化，再手动下载、预览和入库。
-`betalens_db_manager` 已删除；新组件从零实现，不依赖研究层。
-研究层仍使用 `betalens/datafeed/config.local.json` 配置只读连接，新接口表需要独立的数据集适配。
+数据库凭据放在仓库外，通过 `BETALENS_CONFIG` 指定。安装包不会初始化数据库或下载行情。
 
-数据库、依赖包、数据导入、Dashboard 和常见故障的逐步说明见[从零安装教程](docs/getting-started/installation.rst)。
+## 四个仓库
 
-## 快速开始
+| 仓库 | 内容 |
+| --- | --- |
+| [betalens](https://github.com/Janiszzz/betalens) | 核心引擎、归档 API 和随包离线看板资源 |
+| [betalens-db-manager](https://github.com/Janiszzz/betalens-db-manager) | 独立采集、校验、入库和审计管理器 |
+| [betalens-factor](https://github.com/Janiszzz/betalens-factor) | 因子、模板、研究配置和挖掘适配器 |
+| [betalens-dashboard](https://github.com/Janiszzz/betalens-dashboard) | 在线工作台及离线看板前端源码 |
 
-```python
-from betalens.datafeed import get_absolute_trade_days
-from betalens.factor.factor import (
-    get_tradable_pool,
-    pre_query_characteristic_data,
-    single_characteristic,
-    get_single_factor_weight,
-)
-from betalens.backtest import BacktestBase
-from betalens.analyst import Analyst
+后三个仓库需要相应 GitHub 访问权限。将四个仓库克隆到同一普通目录；该父目录不建立 Git 仓库。
+从本仓库执行以下命令，为四个组件分别建立环境并安装前端依赖：
 
-# 1. 调仓日 + 可交易池
-days = get_absolute_trade_days("2020-04-30", "2024-04-30", "Y")
-date_ranges, code_ranges = get_tradable_pool(days)
-
-# 2. 查询因子并分组
-data = pre_query_characteristic_data(
-    days,
-    "股息率(报告期)",
-    table_name="fundamentals",
-    date_ranges=date_ranges,
-    code_ranges=code_ranges,
-)
-labeled = single_characteristic(data, "股息率(报告期)", {"股息率(报告期)": 10})
-
-# 3. 生成多空权重
-weights = get_single_factor_weight(labeled, {
-    "factor_key": "股息率(报告期)",
-    "mode": "classic-long-short",
-})
-weights["cash"] = 0
-
-# 4. 回测。BacktestBase 默认从 daily_market 取 收盘价(元)，time_tolerance=24 小时。
-engine = BacktestBase(
-    weight=weights,
-    symbol="Dividend",
-    amount=1_000_000,
-    table_name="daily_market",
-)
-
-# 5. 绩效评价
-Analyst.from_backtest(engine, name="Dividend").report(
-    to_excel="report.xlsx",
-    to_html="report.html",
-)
+```bash
+uv run --no-project --python 3.11 python scripts/bootstrap_workspace.py --workspace ..
 ```
 
-关键口径：
+启动器输出 `BETALENS_FACTOR_ROOT` 和 `BETALENS_RUNTIME_DIR` 的设置命令。组件也可以克隆在不同目录，通过显式配置连接。
 
-- 分组函数是真实接口 `single_characteristic` / `double_characteristic` / `multi_characteristic`。
-- `pre_query_characteristic_data` 默认表是 `fundamentals`，`time_tolerance` 单位是小时。
-- 回测按整数手成交；真实参与净值计算的是 `engine.actual_weight`，不是输入目标 `weight`。
-- 绩效评价首选 `Analyst.from_backtest(...).report(...)`。
+## 离线实验看板
 
-## Dashboard
-
-```powershell
-.\dashboard\run.bat
+```bash
+uv sync --extra experiment-viewer
+uv run python -m betalens.experiments serve --db /absolute/path/experiments.lmdb
 ```
 
-默认地址：
+浏览器打开 `http://127.0.0.1:8020`。该服务只读已有实验归档，网页资源随核心包提供；安装和构建核心不需要私有 UI 仓库。
 
-- 前端：`http://127.0.0.1:5173`
-- 后端 Swagger：`http://127.0.0.1:8000/docs`
+## 研究扩展与输出
 
-Dashboard 扫描 `betalens-factor/` 下的 YAML 因子配置，支持因子发现、参数编辑、运行日志、结果图表、持仓/交易明细分页、Excel/HTML/profiling 下载。详情见 [dashboard/README.md](dashboard/README.md)。
+核心挖掘入口仍是 `betalens.factor.mining.run_mining(parameter_space, performance)`。
+Alpha101 的紧凑配置由研究仓库提供的 `betalens.mining.config_resolvers` 插件展开；通用挖掘不依赖研究仓库。
+`module_search_paths` 显式声明相对于参数 YAML 的适配器目录。
 
-## 项目结构
+配置支持 `${BETALENS_RUNTIME_DIR}`；未设置环境变量时，使用平台用户状态目录。
+普通相对路径仍相对于 YAML 所在目录。运行数据、凭据和个人研究产物不进入源码仓库。
 
-```text
-betalens/
-├── betalens/              # 主包：datafeed / factor / backtest / analyst / eventstudy / robust
-├── betalens-factor/       # 因子脚本、YAML 参数、运行产物和参数挖掘入口
-├── betalens-db-manager/ # 独立发行的数据基础设施工具
-├── dashboard/             # FastAPI + React/Vite Dashboard
-├── docs/                  # Sphinx 文档
-├── tests/                 # 测试
-├── requirements.txt
-├── pyproject.toml
-└── README.md
+## 验证和文档
+
+```bash
+uv run pytest tests -q
+uv run python scripts/verify_viewer.py
+uv run python -m sphinx -b html -n -W --keep-going docs docs/_build/html
 ```
 
-## 文档
-
-本地构建：
-
-```powershell
-python -m pip install -r docs\requirements.txt
-python -m sphinx -b html -n -W --keep-going docs docs\_build\html
-```
-
-文档入口：
-
-- 快速开始：[项目全景](docs/getting-started/project-overview.rst) · [从零安装](docs/getting-started/installation.rst) · [10 分钟快速上手](docs/getting-started/quickstart.rst)
-- 用户指南：[Datafeed](docs/guide/datafeed.rst) · [Factor](docs/guide/factor.rst) · [Backtest](docs/guide/backtest.rst) · [Analyst](docs/guide/analyst.rst) · [Dashboard](docs/guide/dashboard.rst) · [因子管线](docs/guide/factor-pipeline.rst) · [参数挖掘](docs/guide/factor-mining.rst) · [数据库管理](docs/guide/infra.rst)
-- API 参考：[Datafeed](docs/api/datafeed.rst) · [Factor](docs/api/factor.rst) · [Backtest](docs/api/backtest.rst) · [Analyst](docs/api/analyst.rst) · [EventStudy](docs/api/eventstudy.rst) · [Robust](docs/api/robust.rst)
-
-## 依赖
-
-核心依赖见 [pyproject.toml](pyproject.toml) 和 [requirements.txt](requirements.txt)。可选依赖组：
-
-- `viz`：plotly 交互图。
-- `dashboard`：FastAPI / Uvicorn / Pydantic / PyArrow。
-- `db`：PostgreSQL 文件导入、Parquet 和旧 XLS 支持。
-- 基础设施网页与 CLI：单独安装 `./betalens-db-manager`。
-- `full`：一次安装上述全部可选能力，推荐新用户使用。
-
-## 许可证
-
-本项目采用 MIT 许可证，详见 [LICENSE](LICENSE)。
-
-## 联系
-
-- 作者：Janis
-- GitHub：[@Janiszzz](https://github.com/Janiszzz)
+[完整安装说明](docs/getting-started/installation.rst) · [项目结构](docs/getting-started/project-overview.rst) · [MIT 许可证](LICENSE)

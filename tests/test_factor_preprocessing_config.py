@@ -12,13 +12,6 @@ import betalens.factor.mining as mining
 from betalens.factor.config import ConfigError, factor_spec_options
 
 
-FACTOR_ROOT = Path(__file__).parents[1] / "betalens-factor"
-if str(FACTOR_ROOT) not in sys.path:
-    sys.path.insert(0, str(FACTOR_ROOT))
-
-import factor_template  # noqa: E402
-
-
 def _config(*, use_industry: bool, **preprocessing):
     return {
         "factor_spec": {
@@ -77,37 +70,6 @@ def test_factor_spec_preprocessing_options_are_independent_and_validated():
         )
 
 
-def test_ordinary_pipeline_can_disable_winsorization_only():
-    factor_template._ensure_runtime()
-    timestamp = pd.Timestamp("2024-01-02 15:00:00")
-    raw = pd.DataFrame(
-        {
-            "input_ts": timestamp,
-            "code": [f"S{i}" for i in range(10)],
-            "F": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1000.0],
-        }
-    )
-    pipeline = factor_template.FactorPipeline(
-        factor_template.FactorSpec(name="F", inputs={}, compute=lambda: None)
-    )
-
-    processed, stats = pipeline._preprocess_with_stats(
-        raw,
-        "F",
-        industry_scheme=None,
-        mktcap_col=None,
-        preprocessing={
-            "winsorize_method": "none",
-            "winsorize_n": 3.0,
-            "standardize_method": "zscore",
-            "neutralize": False,
-        },
-        verbose=False,
-    )
-
-    expected = (raw["F"] - raw["F"].mean()) / raw["F"].std()
-    pd.testing.assert_series_equal(processed["F"], expected, check_names=False)
-    assert stats is None
 
 
 def test_mining_pipeline_honors_preprocessing_options():

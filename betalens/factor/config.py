@@ -6,6 +6,8 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
+from betalens.paths import resolve_path as _resolve_path
+
 
 class ConfigError(ValueError):
     """Raised when a YAML parameter file is missing required structure."""
@@ -121,10 +123,7 @@ def resolve_preprocessing_options(
 
 
 def resolve_path(value: str | Path, base_dir: str | Path) -> Path:
-    path = Path(value)
-    if path.is_absolute():
-        return path.resolve()
-    return (Path(base_dir) / path).resolve()
+    return _resolve_path(value, base_dir)
 
 
 def resolve_run_output_dir(config: Mapping[str, Any], config_path: str | Path) -> Path:
@@ -272,3 +271,21 @@ def factor_spec_options(config: Mapping[str, Any], config_path: str | Path) -> d
     if "mask_inputs_by_pit" in factor_spec:
         options["mask_inputs_by_pit"] = bool(factor_spec.get("mask_inputs_by_pit", False))
     return options
+
+
+def experiment_export_settings(config, *, base_dir=None):
+    value = config.get("experiment_export", {})
+    if not isinstance(value, dict):
+        raise ConfigError("experiment_export 必须是字典")
+    unknown = value.keys() - {"enabled", "store_path", "capture_selected"}
+    if unknown:
+        raise ConfigError(f"未知 experiment_export 配置: {sorted(unknown)}")
+    enabled = value.get("enabled", False)
+    capture = value.get("capture_selected", True)
+    if not isinstance(enabled, bool) or not isinstance(capture, bool):
+        raise ConfigError("experiment_export.enabled/capture_selected 必须为布尔值")
+    path = value.get("store_path", "${BETALENS_RUNTIME_DIR}/experiments.lmdb")
+    if not isinstance(path, str) or not path.strip():
+        raise ConfigError("experiment_export.store_path 必须是非空路径")
+    path = resolve_path(path, base_dir or Path.cwd())
+    return {"enabled": enabled, "store_path": str(path.resolve()), "capture_selected": capture}

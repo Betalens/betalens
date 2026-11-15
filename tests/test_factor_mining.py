@@ -42,24 +42,6 @@ def _mock_evaluation(nav, weights=None):
         logs, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(columns=COLUMNS))
 
 
-def test_alpha101_compact_factor_list_expands_automatic_configs(monkeypatch):
-    alpha_directory = Path(__file__).parents[1] / "betalens-factor" / "alpha101"
-    monkeypatch.syspath_prepend(str(alpha_directory))
-
-    resolved = mining._resolve_alpha_configs(
-        {
-            "alpha101_parameter_generation": {
-                "range_multiplier": 10,
-                "max_dimensions": 5,
-            }
-        },
-        ["ALPHA7", "alpha8"],
-    )
-
-    assert set(resolved) == {"ALPHA7", "ALPHA8"}
-    assert resolved["ALPHA7"]["module"] == "alpha101_mining"
-    assert resolved["ALPHA7"]["execution_mode"] == "precomputed"
-    assert isinstance(resolved["ALPHA7"]["parameters"], dict)
 
 
 def test_heatmap_uses_all_parameter_pairs_and_mean_aggregation(tmp_path):
@@ -264,28 +246,6 @@ def test_tpe_with_all_invalid_previous_results_does_not_raise_keyerror():
         monkeypatch.undo()
 
 
-def test_alpha101_auto_space_uses_multiplier_dimensions_and_type_limits(monkeypatch):
-    alpha_dir = Path("betalens-factor/alpha101").resolve()
-    monkeypatch.syspath_prepend(str(alpha_dir))
-    sys.modules.pop("alpha101_parameters", None)
-    from alpha101_parameters import mining_parameter_specs
-
-    alpha3 = mining_parameter_specs(3)
-    window = alpha3["rank_open_rank_volume_correlation_window"]
-    assert window == {"type": "int", "low": 1, "high": 100, "scale": "log", "step": 1}
-
-    capped = mining_parameter_specs(
-        3,
-        range_multiplier=20,
-        max_dimensions=1,
-        type_limits={"window": {"low": 2, "high": 50}},
-    )
-    assert capped["rank_open_rank_volume_correlation_window"]["low"] == 2
-    assert capped["rank_open_rank_volume_correlation_window"]["high"] == 50
-
-    alpha1 = mining_parameter_specs(1, max_dimensions=1)
-    assert alpha1["returns_threshold"]["type"] == "float"
-    assert alpha1["returns_threshold"]["low"] < 0 < alpha1["returns_threshold"]["high"]
 
 
 def test_cache_open_or_build_and_slice(tmp_path):

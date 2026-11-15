@@ -10,9 +10,7 @@ from pathlib import Path
 # Add project root and repo root to sys.path for autodoc
 DOCS_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = DOCS_DIR.parent  # betalens repo root
-REPO_ROOT = PROJECT_ROOT.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(REPO_ROOT))
 
 # -- Project information -----------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information

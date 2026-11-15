@@ -9,13 +9,6 @@ import pytest
 from betalens.factor.factor import get_single_factor_weight, single_characteristic
 
 
-FACTOR_ROOT = Path(__file__).parents[1] / "betalens-factor"
-if str(FACTOR_ROOT) not in sys.path:
-    sys.path.insert(0, str(FACTOR_ROOT))
-
-from factor_template import group_balance_statistics  # noqa: E402
-
-
 def _sample() -> pd.DataFrame:
     values = [1, 1, 1, 1, 2, 2, 3, 3, 4, 5]
     return pd.DataFrame({
@@ -121,17 +114,3 @@ def test_freeplay_selector_compatibility_depends_on_grouping_mode():
     })
     assert equal_weights.iloc[0].gt(0).sum() == 2
     assert equal_weights.iloc[0].lt(0).sum() == 2
-
-
-def test_group_balance_profiling_reports_count_and_value_separation():
-    labeled = single_characteristic(
-        _sample(), "characteristic", {"characteristic": 5}, grouping_mode="equal_count"
-    )
-    by_date, summary = group_balance_statistics(labeled, "characteristic")
-    row = by_date.iloc[0]
-
-    assert row["actual_groups"] == 5
-    assert row["group_count_range"] <= 1
-    assert row["same_value_boundary_count"] >= 1
-    assert not bool(row["value_separation_sufficient"])
-    assert summary.iloc[0]["count_balanced_ratio"] == pytest.approx(1.0)

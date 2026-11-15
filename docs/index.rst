@@ -123,16 +123,14 @@ Betalens 文档
 实施与验收记录
 --------------
 
-以下记录对应各自日期的计划与验收；当前运行合同以用户指南和 API 参考为准。
+记录按各自日期保留；组件维护记录通过独立仓库链接访问。
 
 .. toctree::
    :maxdepth: 1
+   :glob:
 
-   plans/tushare-database-iteration-20261018
-   plans/db-manager-audit-remediation-20261023
-   plans/db-manager-audit-remediation-20261023-results
-   plans/db-manager-mapping-audit-20261024
-   plans/db-manager-production-smoke-20261025
+   plans/*
+
 
 索引
 ----

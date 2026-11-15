@@ -354,7 +354,7 @@ def test_direct_and_mining_adapter_produce_same_nav(simulate):
 
 
 def test_dashboard_uses_drift_and_preserves_first_fee_loss(simulate):
-    from dashboard.backend.serialization import build_timing_payload
+    from betalens.analyst.presentation import build_timing_payload
     panel = bars({"A": [100, 100]})
     weights = pd.DataFrame({"A": [1.]}, index=pd.to_datetime(["2024-01-02"]))
     bt = simulate(panel, weights, amount=100_000, ftc=10, ptc=.001)
