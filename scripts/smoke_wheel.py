@@ -33,7 +33,7 @@ def main():
         print("Installed wheel viewer and static resources passed")
     ''')
     with tempfile.TemporaryDirectory() as folder:
-        subprocess.run([str(args.python.resolve()), "-I", "-c", code], cwd=folder, check=True)
+        subprocess.run([str(args.python.absolute()), "-I", "-c", code], cwd=folder, check=True)
 
 
 if __name__ == "__main__":
