@@ -22,6 +22,8 @@ def share_rule(market: str) -> ShareRule:
         return ShareRule(100, 100)
     if market == "科创板":
         return ShareRule(200, 1)
+    if market == "北交所":
+        return ShareRule(100, 1)
     raise ValueError(f"未支持或缺失的股票板块: {market!r}；目前支持主板、创业板、科创板")
 
 

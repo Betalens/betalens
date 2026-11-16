@@ -645,15 +645,11 @@ def _fetch_trade_status(universe: Sequence[str], dates: Sequence[Any]) -> pd.Dat
         )
         for offset in range(0, len(index), 120):
             block = index[offset:offset + 120]
-            value = data.query_trade_status({"codes": list(universe), "dates": [day.strftime("%Y-%m-%d") for day in block]})
-            if value is None or value.empty:
-                continue
-            value = value.copy()
-            value["day"] = pd.to_datetime(value["datetime"]).dt.normalize()
-            wide = value.pivot_table(index="day", columns="code", values="value", aggfunc="first")
-            common_days = result.index.intersection(wide.index)
-            common_codes = result.columns.intersection(wide.columns)
-            result.loc[common_days, common_codes] = wide.loc[common_days, common_codes].astype(np.int8)
+            wide = data.query_trade_status_matrix(list(universe), list(block), granularity='day')
+            if wide.isna().any().any():
+                raise ValueError('停牌覆盖缺口，不能生成挖掘输入缓存')
+            wide.index = pd.DatetimeIndex(wide.index).normalize()
+            result.loc[block, list(universe)] = wide.reindex(index=block, columns=list(universe)).astype(np.int8)
             completed = offset // 120 + 1
             if _progress_due(completed, blocks, updates=10):
                 _LOGGER.info(
@@ -753,7 +749,7 @@ def _cache_signature(
         if value is not None and str(value).strip()
     })
     payload = {
-        "schema": 6,
+        "schema": 7,
         "dataset_version": cache_config.get("dataset_version", "default"),
         "start": start,
         "end": end,
@@ -1691,7 +1687,7 @@ def _evaluate_candidate(module: str, factor_id: str, params: Mapping[str, Any], 
             if factor is not None:
                 if getattr(active_spec.factor_spec, "strategy_type", "cross_sectional") != "timing":
                     metrics.update(_rank_ic_metrics(active_rank_ic_observations, pairs))
-            row = {"factor_id": factor_id, "candidate_id": candidate, "stage": stage, "window_id": window.window_id, "window_start": window.start, "window_end": window.end, "params_json": params_json, **params, **metrics, "calculation_version": "backtest-v2-drift-risk", "evaluation_version": "actual-v1", "error": None}
+            row = {"factor_id": factor_id, "candidate_id": candidate, "stage": stage, "window_id": window.window_id, "window_start": window.start, "window_end": window.end, "params_json": params_json, **params, **metrics, "calculation_version": "backtest-v3-daily-suspension-delist", "evaluation_version": "actual-v1", "error": None}
             if report_progress:
                 window_elapsed = time.perf_counter() - windows_started
                 eta = window_elapsed / position * (len(windows) - position)
@@ -1709,7 +1705,7 @@ def _evaluate_candidate(module: str, factor_id: str, params: Mapping[str, Any], 
                     _human_duration(eta),
                 )
         except Exception as exc:
-            row = {"factor_id": factor_id, "candidate_id": candidate, "stage": stage, "window_id": window.window_id, "window_start": window.start, "window_end": window.end, "params_json": params_json, **params, "calculation_version": "backtest-v2-drift-risk", "evaluation_version": "actual-v1", "error": f"{type(exc).__name__}: {exc}"}
+            row = {"factor_id": factor_id, "candidate_id": candidate, "stage": stage, "window_id": window.window_id, "window_start": window.start, "window_end": window.end, "params_json": params_json, **params, "calculation_version": "backtest-v3-daily-suspension-delist", "evaluation_version": "actual-v1", "error": f"{type(exc).__name__}: {exc}"}
             _LOGGER.exception(
                 "%s候选 %s：第%d/%d个窗口计算失败，窗口方案=%s，错误=%s",
                 _stage_name(stage),

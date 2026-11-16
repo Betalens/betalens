@@ -314,12 +314,16 @@ def _strict_trade_status(source, table_name, codes, dates, metric="交易状态"
     records = []
     with reader.snapshot():
         local_days = [local_time(at).date().isoformat() for at in dates]
-        scopes = load_reference(reader, "suspension", codes=codes, start=min(local_days), end=max(local_days)) if dates and codes != [] else []
+        from .suspension_daily import market_scopes, FORMAT as MARKET_FORMAT
+        scopes = market_scopes(reader, local_days) if pit_policy != 'strict' else []
+        covered = {s['selector']['trade_date'] for s in scopes if s.get('format') == MARKET_FORMAT and s.get('complete')}
+        if not set(local_days) <= covered:
+            scopes = load_reference(reader, 'suspension', codes=codes, start=min(local_days), end=max(local_days))
         index = SuspensionScopes(scopes)
         if codes is None:
             require_columns(reader, "security_dim", {"security_code": "text", "asset_type": "text"})
             securities = reader.rows("security_dim", ["security_code"], [("asset_type", "=", "stock")])
-            codes = sorted({r["security_code"] for r in securities} | {s["selector"]["security_code"] for s in scopes})
+            codes = sorted({r["security_code"] for r in securities} | {s["selector"]["security_code"] for s in scopes if s['selector'].get('security_code')})
         versions = sorted({(s['revision_id'], s['_manifest_hash']) for s in scopes})
         cache_key = None
         if matrix:

@@ -1067,6 +1067,9 @@ def build_timing_payload(bt: Any, factor_values: pd.DataFrame | None = None) -> 
         "tradeSegments": segments,
         "prediction": prediction["charts"]["prediction"],
         "riskEvents": _json_records(getattr(bt, "risk_events", None)),
+        "executionBlocks": _json_records(getattr(bt, "execution_blocks", None)),
+        "delistEvents": _json_records(getattr(bt, "delist_events", None)),
+        "valuationAdjustments": _json_records(getattr(bt, "valuation_adjustments", None)),
     }
     return payload
 
@@ -1298,6 +1301,10 @@ def build_result_payload(
             "compute_kwargs": run.compute_kwargs,
         },
         "calculationVersion": getattr(run.backtest, "calculation_version", None),
+        "executionPolicy": getattr(run.backtest, "execution_policy", None),
+        "executionBlocks": _json_records(getattr(run.backtest, "execution_blocks", None)),
+        "delistEvents": _json_records(getattr(run.backtest, "delist_events", None)),
+        "valuationAdjustments": _json_records(getattr(run.backtest, "valuation_adjustments", None)),
         "riskEvents": _json_records(getattr(run.backtest, "risk_events", None)),
         "metrics": build_metrics(run.analyst, run.backtest),
         "timing": build_timing_payload(run.backtest, factor_values),

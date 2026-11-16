@@ -485,7 +485,8 @@ class Analyst:
             forward_returns=getattr(bt, 'research_forward_returns', None), research_schedule=getattr(bt, 'research_schedule', None),
             trade_cycles=getattr(bt, 'trade_cycles', None),
         )
-        an.metadata.update(calculation_version=getattr(bt, 'calculation_version', 'legacy'))
+        an.metadata.update(calculation_version=getattr(bt, 'calculation_version', 'legacy'),
+                           execution_policy=getattr(bt, 'execution_policy', None))
         return cls(an, name=name)
 
     @classmethod
@@ -525,7 +526,7 @@ class Analyst:
         meta = _read('meta', index_col=None)
         metadata = dict(zip(meta['key'], meta['value'])) if meta is not None and {'key', 'value'}.issubset(meta.columns) else {}
         cost_price = _read('cost_price')
-        if cost_price is not None and str(metadata.get('calculation_version', '')).startswith('backtest-v2'):
+        if cost_price is not None and str(metadata.get('calculation_version', '')).startswith(('backtest-v2','backtest-v3')):
             cost_price.attrs['index_role'] = 'execution_events'
         forward = rows('research_forward_returns')
         if forward is not None and 'valid' in forward:

@@ -282,3 +282,16 @@ SQL 每批最多 512 个不同输入对，仍由共用逻辑核验同时间冲�
 分配峰值由 tracemalloc 测得，RSS 峰值采样客户端进程，含样本和解释器、不含数据库服务。
 传输字节为解码记录重编码 JSON 的估算；PG 扫描量来自独立 EXPLAIN ANALYZE，CH 来自响应 summary。
 首次耗时不代表严格冷缓存；未清理共享服务缓存，也未调整生产索引。
+
+
+全市场逐日停牌查询
+------------------
+
+``Datafeed("stock_suspension_intervals_versions").query_suspension_matrix(codes, dates)``
+返回 nullable boolean 矩阵。完整覆盖下，当日存在任意 S 记录为 True，无 S 为 False；
+未上市、休市或缺少证据返回 NA。``query_trade_status_matrix(..., granularity="day")``
+保留 1/0/-1/NA 状态，并在 attrs 中保存版本及上市范围。
+
+逐日查询使用可信发布的全市场事件集，不从最近行情或“无记录”推定正常。
+北交所新旧代码只按来源映射关联，保留原始记录，不以上市日期推测代码切换日期。
+无法确认的历史命名空间保留未知；全市场股票池不自动纳入此类标识。

@@ -67,7 +67,7 @@ class BacktestBase:
     reinvested share count, not a broker share ledger.
     """
 
-    calculation_version = "backtest-v2-drift-risk"
+    calculation_version = "backtest-v3-daily-suspension-delist"
 
     def __init__(self, weight, symbol, amount, ftc=0.0, ptc=0.0, verbose=True,
                  metric="close", table_name="market_daily_post_adjusted",
@@ -102,6 +102,8 @@ class BacktestBase:
         self.trade_status_table = trade_status_table
         if trade_status_mode not in {"to_cash", "hold", "redistribute", "as_normal", "report_only"}:
             raise BacktestDataError("无效 trade_status_mode: " + str(trade_status_mode))
+        if trade_status_mode != "to_cash":
+            warnings.warn("trade_status_mode 已弃用；停牌日统一禁止买卖并保留待成交目标", DeprecationWarning, stacklevel=2)
         self.risk_config = RiskConfig.parse(risk)
         self._risk = RiskManager(self.risk_config)
         self.price_time_map = {"open": "09:30", "close": "15:00", **(price_time_map or {})}
@@ -124,59 +126,14 @@ class BacktestBase:
         if self._explicit_end is not None and self._explicit_end < self.start:
             raise DateMismatchError("end_date 不能早于首个目标时间")
         self.data_sources = {"prices": "database", "trade_status": "database" if check_trade_status else "disabled"}
-        self.get_trade_status()
         self._load_data()
+        self.get_trade_status()
         self._run()
 
     def get_trade_status(self):
-        """Query once, preserving target timestamps; this only changes targets."""
-        self.effective_target_weight = self.weight.copy()
-        self.trade_status = None
-        self.trade_status_matrix = None
-        if self.check_trade_status and self.active_codes:
-            db = None
-            try:
-                db = Datafeed(self.trade_status_table)
-                self.trade_status = db.query_trade_status({"codes": self.active_codes,
-                    "dates": [ts.strftime("%Y-%m-%d %H:%M:%S.%f") for ts in self.weight.index]})
-            except Exception as exc:
-                warnings.warn(f"交易状态查询失败，保留目标权重并标记未知: {exc}", UserWarning)
-            finally:
-                if db is not None:
-                    db.close()
-            if self.trade_status is not None and not self.trade_status.empty:
-                status = self.trade_status.copy()
-                status["datetime"] = status["datetime"].map(_local)
-                self.trade_status_matrix = status.pivot_table(index="datetime", columns="code", values="value", aggfunc="first").reindex(index=self.weight.index, columns=self.codes)
-                self._apply_trade_status()
-        self.effective_target_weight["cash"] = 1.0 - self.effective_target_weight[self.codes].sum(axis=1)
+        from .tradability import prepare
+        prepare(self, Datafeed, BacktestDataError)
         return self.trade_status
-
-    def _apply_trade_status(self):
-        if self.trade_status_mode in {"as_normal", "report_only"}:
-            return
-        for pos, ts in enumerate(self.weight.index):
-            suspended = [c for c in self.active_codes
-                         if pd.notna(self.trade_status_matrix.at[ts, c])
-                         and self.trade_status_matrix.at[ts, c] == 0
-                         and self.effective_target_weight.at[ts, c] != 0]
-            if not suspended:
-                continue
-            row = self.effective_target_weight.loc[ts].copy()
-            if self.trade_status_mode == "hold" and pos:
-                self.effective_target_weight.loc[ts] = self.effective_target_weight.iloc[pos - 1]
-                continue
-            for code in suspended:
-                self.effective_target_weight.at[ts, code] = 0.0
-            if self.trade_status_mode == "redistribute":
-                for side in (1, -1):
-                    side_codes = [c for c in self.codes if row[c] * side > 0]
-                    remaining = [c for c in side_codes if c not in suspended]
-                    old_total = sum(abs(row[c]) for c in side_codes)
-                    new_total = sum(abs(row[c]) for c in remaining)
-                    if new_total:
-                        for c in remaining:
-                            self.effective_target_weight.at[ts, c] *= old_total / new_total
 
     def _load_data(self):
         db = Datafeed(self.table_name)
@@ -286,6 +243,12 @@ class BacktestBase:
     def _process_orders(self, ts, quotes):
         eligible = {}
         for code, order in list(self._pending.items()):
+            from .tradability import permitted
+            # Delisting exits are allowed at their scheduled final executable
+            # close; all other orders share the daily execution barrier.
+            if order['source'] != 'delist' or ts != self._delist_times.get(code):
+                if not permitted(self, code, ts, order):
+                    continue
             quote = quotes.get((code, order["metric"]))
             later = ts > order["target_ts"] if order["source"] == "risk" else ts >= order["target_ts"]
             if quote is not None and later:
@@ -294,8 +257,12 @@ class BacktestBase:
         if not eligible:
             return
         equity = self._equity()
-        if equity <= 0:
-            raise BacktestDataError(f"账户净资产不为正，无法继续分配: {ts}")
+        if equity == 0:
+            for order, _ in eligible.values(): order['status'] = 'capital_exhausted'
+            self._pending.clear()
+            return
+        if equity < 0:
+            raise BacktestDataError(f"账户净资产为负，无法继续分配: {ts}")
         self._execution_equity = equity
         proposals = {}
         for code, (order, quote) in eligible.items():
@@ -354,11 +321,11 @@ class BacktestBase:
 
     def _snapshot(self, ts, fresh_close):
         equity = self._equity()
-        if equity <= 0:
-            raise BacktestDataError(f"账户净资产不为正: {ts}")
+        if equity < 0:
+            raise BacktestDataError(f"账户净资产为负: {ts}")
         values = {**self._values, "cash": self._cash}
         self._daily_values[ts] = values
-        self._daily_weights[ts] = {c: v / equity for c, v in values.items()}
+        self._daily_weights[ts] = {c: v / equity if equity else 0.0 for c, v in values.items()}
         self._daily_pnls[ts] = {**self._pnl, "cash": 0.0}
         self._daily_fees[ts] = {**self._fees, "cash": 0.0}
         self._daily_prices[ts] = {**{c: self._marks[c] if self._marks[c] > 0 else np.nan for c in self.codes}, "cash": 1.0}
@@ -401,6 +368,11 @@ class BacktestBase:
                 events[ts]["snapshot"] = True
         if self.end not in events or not events[self.end]["snapshot"]:
             events[self.end]["snapshot"] = True
+        for code, exit_at in self._delist_times.items():
+            events[exit_at]
+        for code, retired in self._delist_dates.items():
+            at = retired + self._clocks['close']
+            if self.start <= at <= self.end: events[at]['snapshot'] = True
         for ts in sorted(events):
             event = events[ts]
             quotes = event["quotes"]
@@ -410,8 +382,12 @@ class BacktestBase:
                     marks[code] = quote
             for code, quote in marks.items():
                 self._mark(code, quote)
+            from .tradability import delisting_events
+            delisting_events(self, ts)
             for row in event["signals"]:
                 for code in self.active_codes:
+                    if code in self._delist_closed or self._equity() == 0:
+                        continue
                     order = self._new_order(code, ts, row[code], self.metric, cash_weight=row["cash"])
                     if not self._risk.accepts(code, ts):
                         order["status"] = "risk_blocked"
@@ -434,6 +410,8 @@ class BacktestBase:
                         self._pending[code] = self._new_order(code, ts, 0.0,
                             self.risk_config.execution_metric, source="risk", event_id=risk_event["event_id"])
         self._finish()
+        from .tradability import finish
+        finish(self)
 
     def _finish(self):
         columns = self.codes + ["cash"]
@@ -486,10 +464,11 @@ class BacktestBase:
         self.trade_cycles = build_trade_cycles(self.rebalance_log, self.synthetic_settlements, self.daily_position_value, self.daily_amount.index)
 
     def dump_to_excel(self, filepath):
-        attrs = ["weight", "effective_target_weight", "actual_weight", "daily_weight", "cost_price", "raw_cost_price", "actual_datetime", "cost_ret", "amount", "position", "position_units", "daily_price", "daily_raw_price", "daily_amount", "nav", "daily_returns", "daily_position_value", "daily_pnl", "daily_pnl_total", "daily_fees", "rebalance_log", "order_log", "risk_events", "synthetic_settlements", "valuation_audit", "price_audit", "trade_status", "trade_status_matrix"]
+        attrs = ["weight", "effective_target_weight", "actual_weight", "daily_weight", "cost_price", "raw_cost_price", "actual_datetime", "cost_ret", "amount", "position", "position_units", "daily_price", "daily_raw_price", "daily_amount", "nav", "daily_returns", "daily_position_value", "daily_pnl", "daily_pnl_total", "daily_fees", "rebalance_log", "order_log", "risk_events", "synthetic_settlements", "valuation_audit", "price_audit", "trade_status", "trade_status_matrix", "execution_blocks", "delist_events", "valuation_adjustments"]
         metadata = {k: getattr(self, k) for k in ["symbol", "metric", "table_name", "initial_amount", "ftc", "ptc", "start", "end", "trades", "calculation_version"]}
         attrs.extend(["trade_cycles", "research_schedule", "research_forward_returns", "research_group_nav", "research_group_coverage", "factor_values"])
-        metadata.update(risk=json.dumps(asdict(self.risk_config), ensure_ascii=False),
+        metadata.update(execution_policy=json.dumps(self.execution_policy, ensure_ascii=False),
+                        risk=json.dumps(asdict(self.risk_config), ensure_ascii=False),
                         price_time_map=json.dumps(self.price_time_map, ensure_ascii=False),
                         data_sources=json.dumps(self.data_sources, ensure_ascii=False),
                         position_semantics="dividend-reinvested equivalent shares")

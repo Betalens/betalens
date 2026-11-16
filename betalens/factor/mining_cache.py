@@ -178,7 +178,7 @@ def publish(
         os.replace(staging, final)
         temporary = cache_dir / f".input_manifest.{uuid.uuid4().hex}.tmp"
         _json_write(temporary, {
-            "schema_version": 4,
+            "schema_version": 5,
             "cache_signature": signature,
             "created_at": time.time(),
             "universe": universe,
@@ -244,7 +244,7 @@ def _load_descriptor(root: Path, descriptor: Mapping[str, Any] | None) -> dict[s
 def open_manifest(path: str | Path) -> dict[str, Any]:
     path = Path(path).resolve()
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if int(payload.get("schema_version", -1)) != 4:
+    if int(payload.get("schema_version", -1)) != 5:
         raise RuntimeError(f"unsupported mining cache schema: {payload.get('schema_version')}")
     root = path.parent / "datasets"
     datasets = payload["datasets"]

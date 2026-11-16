@@ -75,12 +75,15 @@ def get_tradable_pool(date_list, include_abnormal=False):
 
     try:
         dates = [pd.Timestamp(d).strftime('%Y-%m-%d') for d in date_list]
-        request = data.query_trade_status({'codes': None, 'dates': dates})
+        matrix = data.query_trade_status_matrix(None, dates, granularity='day')
+        if matrix.isna().any().any():
+            raise ValueError('停牌覆盖缺口，无法生成股票池')
+        request = matrix.rename_axis(index='datetime', columns='code').stack(dropna=False).rename('value').reset_index()
 
         if not request.empty:
             if include_abnormal:
                 # 纳入所有已上市股票（排除 -1 无法交易）
-                request = request.loc[request['value'] != -1]
+                request = request.loc[request['value'].isin([0, 1])]
             else:
                 # 仅正常交易
                 request = request.loc[request['value'] == 1]

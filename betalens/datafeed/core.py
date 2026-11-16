@@ -52,16 +52,28 @@ class Datafeed:
         params = self._require(params, ("dates",))
         return query.query_trade_status(self, self.sheet, params.get("codes"), params["dates"], params.get("metric", "交易状态"))
 
-    def query_trade_status_matrix(self, codes, dates):
+    def query_trade_status_matrix(self, codes, dates, *, granularity='instant'):
         """Return a nullable Int8 matrix; each call verifies publication contents.
 
         A bounded per-subscription cache reuses derived matrices only after the
         current immutable manifests and rows have passed the normal checks.
         """
+        if granularity not in {'instant','day'}:
+            raise ValueError('granularity 须为 instant 或 day')
+        if granularity == 'day':
+            from .suspension_daily import daily_status
+            return daily_status(self,codes,dates)
         if self.sheet != 'stock_suspension_intervals_versions':
             raise NotImplementedError('状态矩阵仅支持可信停牌参考表')
         return query._strict_trade_status(self, self.sheet, codes, dates,
                                          pit_policy=self.pit_policy, matrix=True)
+
+    def query_suspension_matrix(self, codes, dates):
+        """Daily boolean flags; nonlisted, closed and unproven cells are NA."""
+        status=self.query_trade_status_matrix(codes,dates,granularity='day')
+        result=status.eq(0).astype('boolean').mask(status.eq(-1))
+        result.attrs=dict(status.attrs)
+        return result
 
     def query_nearest_before(self, params=None):
         p = self._require(params, ("codes", "datetimes", "metric"))

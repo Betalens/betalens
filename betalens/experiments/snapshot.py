@@ -16,6 +16,7 @@ BACKTEST_TABLES = (
     "daily_amount", "nav", "daily_returns", "daily_position_value", "daily_pnl",
     "daily_pnl_total", "daily_fees", "rebalance_log", "order_log", "risk_events",
     "synthetic_settlements", "valuation_audit", "price_audit", "trade_status",
+    "execution_blocks", "delist_events", "valuation_adjustments",
     "trade_status_matrix", "trade_cycles", "research_schedule", "research_forward_returns",
     "research_group_nav", "research_group_coverage", "factor_values",
 )
@@ -61,7 +62,7 @@ def capture_backtest(bt, analyst=None) -> Snapshot:
                             if isinstance(getattr(bt, key, None), (pd.Series, pd.DataFrame))})
     snapshot.metadata.update({key: json_value(getattr(bt, key)) for key in (
         "symbol", "metric", "table_name", "initial_amount", "ftc", "ptc", "start", "end",
-        "trades", "calculation_version", "risk_config", "price_time_map", "data_sources",
+        "trades", "calculation_version", "execution_policy", "risk_config", "price_time_map", "data_sources",
     ) if hasattr(bt, key)})
     snapshot.metadata["snapshot_kind"] = "backtest"
     return snapshot

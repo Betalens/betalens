@@ -57,7 +57,7 @@ def _documents(reader, table, filters=()):
     return result
 
 
-def load_reference(reader, module, *, codes=None, exchange=None, start=None, end=None):
+def load_reference(reader, module, *, codes=None, exchange=None, start=None, end=None, revision_ids=None):
     """Capture events first, verify immutable manifests, then return scopes.
 
     Unpublished/revoked rows never become candidates. A malformed published
@@ -69,10 +69,11 @@ def load_reference(reader, module, *, codes=None, exchange=None, start=None, end
                                     "record_id": "text", "ingestion_seq": "integer",
                                     "available_at": "timestamp", "availability_basis": "text",
                                     "data_quality_status": "text"})
-    events = _documents(reader, "reference_publication_event")
+    selected = [] if revision_ids is None else [('revision_id','IN',list(revision_ids))]
+    events = _documents(reader, "reference_publication_event", selected)
     revoked = {e["revision_id"] for e in events if e["event_type"] == "revoke"}
     published = {e["revision_id"]: e for e in events if e["event_type"] == "publish" and e["revision_id"] not in revoked}
-    revisions = _documents(reader, "reference_revision", [("module", "=", module)])
+    revisions = _documents(reader, "reference_revision", [("module", "=", module), *selected])
     orphan_ids = sorted(set(published) - {r['revision_id'] for r in revisions})
     if orphan_ids and _documents(reader, 'reference_scope', [('module', '=', module), ('revision_id', 'IN', orphan_ids)]):
         raise VersionConflictError('可信发布缺少修订头')
@@ -96,7 +97,7 @@ def load_reference(reader, module, *, codes=None, exchange=None, start=None, end
         return []
     scopes = _documents(reader, "reference_scope", [("module", "=", module), ('revision_id', 'IN', candidate_ids)])
     wanted = [s for s in scopes if s["revision_id"] in published
-              and (codes is None or s["selector"].get("security_code") in codes)
+              and (codes is None or s["selector"].get("market") == 'CN_A' or s["selector"].get("security_code") in codes)
               and (exchange is None or s["selector"].get("exchange") == exchange)]
     revision_ids = {s["revision_id"] for s in wanted}
     if not revision_ids:
@@ -136,6 +137,7 @@ def load_reference(reader, module, *, codes=None, exchange=None, start=None, end
     return [{**s, "rows": grouped[(s["revision_id"], s["scope_id"])],
              "ingestion_seq": heads[s["revision_id"]]["ingestion_seq"],
              '_manifest_hash': heads[s['revision_id']]['manifest_hash'],
+             **({'_market_evidence': heads[s['revision_id']]['market_evidence']} if 'market_evidence' in heads[s['revision_id']] else {}),
              **({'_evidence_pool': heads[s['revision_id']]['evidence_pool']} if 'evidence_pool' in heads[s['revision_id']] else {})} for s in wanted]
 
 

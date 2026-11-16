@@ -10,8 +10,18 @@ class SuspensionScopes:
     def __init__(self, scopes):
         self.by_code = defaultdict(list)
         self.rows = {}
+        self.market = defaultdict(list)
         verified = set()
         for scope in scopes:
+            if scope.get('format') == 'suspension-market-day-v3':
+                pool=scope.get('_market_evidence',{})
+                rid=scope['revision_id']
+                if rid not in verified:
+                    if any(digest(value)!=ref for ref,value in pool.items()):
+                        raise VersionConflictError('全市场停牌共享证据哈希不匹配')
+                    verified.add(rid)
+                self.market[scope['selector']['trade_date']].append(scope)
+                continue
             if not scope['selector'].get('trade_date') and scope.get('format') != FORMAT:
                 raise VersionConflictError('停牌范围格式未登记')
             self.by_code[scope['selector']['security_code']].append(scope)
@@ -31,6 +41,10 @@ class SuspensionScopes:
     def at(self, code, at, policy='strict'):
         day = local_time(at).date().isoformat()
         candidates = []
+        for scope in self.market.get(day, []):
+            if scope.get('complete'):
+                if policy != 'strict' or proven(scope.get('evidence',{}).get('availability',{}),at):
+                    candidates.append(scope)
         for scope in self.by_code.get(code, []):
             selector = scope['selector']
             if selector.get('trade_date'):
@@ -49,6 +63,17 @@ class SuspensionScopes:
         latest = max(candidates, key=lambda s: int(s['ingestion_seq']))
         if any(s['ingestion_seq'] == latest['ingestion_seq'] and s['revision_id'] != latest['revision_id'] for s in candidates):
             raise VersionConflictError('同一停牌日期的版本顺序冲突')
+        if latest.get('format') == 'suspension-market-day-v3':
+            pool=latest['_market_evidence'];evidence=dict(latest['evidence'])
+            universe=pool[evidence['universe_ref']];aliases=universe.get('aliases',{})
+            canonical=aliases.get(code,code);life=dict(universe['securities'].get(canonical,{}))
+            life['complete']=bool(universe.get('complete') and life.get('list_date') and
+                                  (life.get('list_status')!='D' or life.get('delist_date')))
+            exchange='SZSE' if code.endswith('.SZ') else 'SSE'
+            cal=pool[evidence['calendar_refs'][exchange]]['days'].get(day)
+            evidence.update(lifecycle=life,calendar={'complete':cal is not None,'rows':[{'is_open':cal['is_open']}] if cal else []})
+            return {**latest,'selector':{'security_code':code,'trade_date':day},'evidence':evidence,
+                    'rows':[r for r in latest['rows'] if aliases.get(r['security_code'],r['security_code'])==canonical]}
         if latest.get('format') != FORMAT:
             return latest
         evidence = dict(latest['evidence'])

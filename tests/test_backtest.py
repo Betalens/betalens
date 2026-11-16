@@ -240,14 +240,14 @@ def test_pending_risk_at_end_and_missing_close_are_audited(simulate):
     assert bt.position.A.iloc[-1] > 0
 
 
-def test_target_status_applied_once_without_freezing_holdings(simulate):
+def test_suspended_target_cannot_liquidate_existing_holdings(simulate):
     panel = bars({"A": [100, 100, 100]})
     weights = pd.DataFrame({"A": [1., .5, 0.]}, index=pd.bdate_range("2024-01-02", periods=3))
     bt = simulate(panel, weights, check_trade_status=True,
         status={(pd.Timestamp("2024-01-03"), "A"): 0})
     assert bt.weight.A.tolist() == [1, .5, 0]
-    assert bt.effective_target_weight.A.tolist() == [1, 0, 0]
-    assert bt.position.A.tolist() == [10000, 0, 0]
+    assert bt.effective_target_weight.A.tolist() == [1, .5, 0]
+    assert bt.position.A.tolist() == [10000, 10000, 0]
 
 
 def test_bookkeeping_conservation_and_export(simulate, tmp_path):
@@ -273,7 +273,7 @@ def test_removed_options_invalid_weights_and_unsupported_board(simulate):
     with pytest.raises(BacktestDataError, match="重复"):
         simulate(panel, pd.concat([weights, weights]))
     with pytest.raises(ValueError, match="板块"):
-        simulate(bars({"A": [100]}, markets={"A": "北交所"}), weights)
+        simulate(bars({"A": [100]}, markets={"A": "未知板块"}), weights)
     with pytest.raises(ValueError):
         RiskConfig.parse({"stop_loss": 0})
 

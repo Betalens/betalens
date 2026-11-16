@@ -19,6 +19,7 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
     policy = getattr(source, "pit_policy", "research")
     metrics = list(dict.fromkeys([identifier(m) for m in metrics] + ["close"]))
     columns = {"security_code": "text", "asset_type": "text", "trade_date": "date",
+               "volume": "numeric",
                "adjustment_factor": "numeric", "available_at": "timestamp",
                "availability_basis": "text", "data_quality_status": "text"}
     columns.update({key: "numeric" for m in metrics for key in (m, "raw_" + m)})
@@ -45,6 +46,7 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
         if row["asset_type"] != "stock":
             raise ValueError("整数成交目前仅支持沪深A股: " + row["security_code"])
         record = {"code": row["security_code"], "trade_date": pd.Timestamp(row["trade_date"]),
+                  "volume": float(row['volume']) if row.get('volume') is not None else np.nan,
                   "market": markets.get(row["security_code"]),
                   "available_at": local_time(row["available_at"]),
                   "availability_basis": row["availability_basis"],
@@ -75,7 +77,7 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
             continue
         selected[key] = record
         records.append(record)
-    result_columns = ["code", "trade_date", "market", "adjustment_factor", "available_at",
+    result_columns = ["code", "trade_date", "market", "volume", "adjustment_factor", "available_at",
                       "availability_basis", "data_quality_status", "pit_policy"]
     result_columns += [key for m in metrics for key in (m, "raw_" + m)]
     return pd.DataFrame(records, columns=result_columns).sort_values(["trade_date", "code"]).reset_index(drop=True)
