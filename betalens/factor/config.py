@@ -176,7 +176,7 @@ def run_parameters(config: Mapping[str, Any], config_path: str | Path) -> dict[s
     }
     if "grouping_mode" in run:
         params["grouping_mode"] = str(run["grouping_mode"])
-    optional_bool = ("pretom_only", "verbose")
+    optional_bool = ("pretom_only", "verbose", "report_html")
     optional_int = ("warmup_days", "pretom_lo", "pretom_hi")
     for key in optional_bool:
         if key in run:

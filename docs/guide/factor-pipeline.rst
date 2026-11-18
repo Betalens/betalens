@@ -237,7 +237,11 @@ Dashboard 扫描类级和因子级 YAML，读取 ``meta``、``factor_spec``、``
 缺失值保留 NaN。重复业务日/证券键及 compute 输出轴不一致直接报错。
 Alpha101 的数据库 ``pct_change`` 单位为百分数，公式入口仅除以 100 一次。
 截面 freeplay 的空多空分组在取数前拒绝；择时不受这一分组约束。
-行业继续使用显式版本表来源和 ``scheme_code/level``，不切换数据源掩盖覆盖缺口。
+行业公式输入和行业中性化遵循订阅的 ``pit_policy``：``research`` 查询
+``security_industry_membership`` 并使用登记的方案日期假设，``strict`` 查询
+``stock_industry_membership_versions`` 并核验可信发布及历史可知性。
+两者均保留 ``scheme_code/level``；研究模式不宣称严格 PIT，未导入的方案和归属仍报错或保留缺失。
+行业回归剔除缺少行业标签的样本，不把缺失标签归入基准行业。
 LiqDemand 复用公共预处理、回测和评价步骤，PreTOM 按完整月份确定窗口，
 即使用户仅回测某月的一部分也保持月末定义一致。
 

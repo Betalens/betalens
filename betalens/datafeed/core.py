@@ -109,9 +109,10 @@ class Datafeed:
         from .universe import get_index_universe
         return get_index_universe(self, index_code, date, table_name=self.sheet)
 
-    def get_index_universe_panel(self, index_code, dates):
+    def get_index_universe_panel(self, index_code, dates, *, allow_missing=False):
         from .universe import get_index_universe_panel
-        return get_index_universe_panel(self, index_code, dates, table_name=self.sheet)
+        return get_index_universe_panel(self, index_code, dates, table_name=self.sheet,
+                                       allow_missing=allow_missing)
 
     def get_index_universe_date(self, index_code, date):
         from .universe import get_index_universe_date

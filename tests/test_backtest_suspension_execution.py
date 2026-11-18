@@ -126,3 +126,20 @@ def test_normal_day_missing_quote_is_a_data_gap(execute):
     panel=bars({'A':[100,np.nan,80]})
     weights=pd.DataFrame({'A':[1.]},index=pd.to_datetime(['2024-01-02']))
     with pytest.raises(BacktestDataError,match='缺少有效行情'):execute(panel,weights)
+
+
+def test_missing_quotes_after_exit_remain_audited_without_blocking_flat_account(execute):
+    panel=bars({'A':[100,90,np.nan,np.nan]})
+    panel['volume']=[1000,1000,np.nan,np.nan]
+    weights=pd.DataFrame({'A':[1.,0.,0.]},index=pd.to_datetime(['2024-01-02','2024-01-03','2024-01-04']))
+    bt=execute(panel,weights)
+    assert len(bt.market_data_gaps)==2
+    assert bt.position.A.iloc[-1]==0
+    assert bt.execution_policy['quote_gap_policy']=='raise_when_exposed'
+
+
+def test_missing_quote_with_pending_entry_still_aborts(execute):
+    panel=bars({'A':[100,np.nan,80]})
+    weights=pd.DataFrame({'A':[0.,1.]},index=pd.to_datetime(['2024-01-02','2024-01-03']))
+    with pytest.raises(BacktestDataError,match='缺少有效行情'):
+        execute(panel,weights)

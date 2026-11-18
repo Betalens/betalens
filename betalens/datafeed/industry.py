@@ -11,6 +11,9 @@ from .reference import load_reference, known_scopes
 
 DEFAULT_TABLE = "security_industry_membership"
 VERSION_TABLE = "stock_industry_membership_versions"
+RESEARCH_VERSION_POLICY = "source_version_intervals;retrospective_research_only"
+RESEARCH_VERSION_FIELDS = {"research_valid_from": "date", "research_valid_to": "date",
+                           "research_selection_basis": "text"}
 
 
 def _parameters(scheme_code, level):
@@ -167,6 +170,13 @@ def _research_rows(reader, codes):
     require_columns(reader, DEFAULT_TABLE, membership_fields)
     require_columns(reader, "industry_dim", dimension_fields)
     require_columns(reader, "industry_scheme_dim", scheme_fields)
+    # Managed research applicability is separate from publication/availability.
+    # This explicit opt-in can expose a source's old-version backcast, while
+    # the strict version-table path above remains unchanged.
+    scheme_columns = reader.columns("industry_scheme_dim")
+    if set(RESEARCH_VERSION_FIELDS) & set(scheme_columns):
+        require_columns(reader, "industry_scheme_dim", RESEARCH_VERSION_FIELDS)
+        scheme_fields.update(RESEARCH_VERSION_FIELDS)
     dimensions = {}
     for row in reader.rows("industry_dim", list(dimension_fields)):
         key = (row["scheme_code"], row["industry_code"])
@@ -182,9 +192,27 @@ def _research_rows(reader, codes):
 
 def _research_scheme(schemes, at, requested):
     day = local_time(at).date()
-    eligible = [r for r in schemes if available(r, at) and r.get("event_date") is not None
-                and r["event_date"] <= day and (r["scheme_code"] == requested if requested else
-                re.fullmatch(r"SW[0-9]{4}", r["scheme_code"]))]
+    eligible = []
+    managed = []
+    for row in schemes:
+        if not (row["scheme_code"] == requested if requested else re.fullmatch(r"SW[0-9]{4}", row["scheme_code"])):
+            continue
+        basis = row.get("research_selection_basis")
+        if basis:
+            if basis != RESEARCH_VERSION_POLICY:
+                raise VersionConflictError("未登记的行业研究版本选择口径")
+            first, last = row.get("research_valid_from"), row.get("research_valid_to")
+            if first is None or (last is not None and last <= first) or row.get("event_date") is None:
+                raise VersionConflictError("行业研究版本适用区间无效")
+            if row.get("data_quality_status") not in {"accepted", "verified"}:
+                continue
+            if first <= day and (last is None or day < last):
+                eligible.append(row)
+                managed.append(row)
+        elif available(row, at) and row.get("event_date") is not None and row["event_date"] <= day:
+            eligible.append(row)
+    if len({row["scheme_code"] for row in managed}) > 1:
+        raise VersionConflictError("行业研究版本适用区间重叠")
     if not eligible:
         raise PITUnavailableError("查询时点缺少已可得且生效的行业方案: " + str(requested or "申万"))
     latest = max(r["event_date"] for r in eligible)
@@ -207,6 +235,7 @@ def research_industry(source, codes, dates, scheme_code=None, level=1):
     records = []
     for at in dates:
         selected = _research_scheme(schemes, at, scheme_code)
+        scheme = next(row for row in schemes if row["scheme_code"] == selected)
         day = local_time(at).date()
         hits = {}
         for row in memberships:
@@ -230,7 +259,11 @@ def research_industry(source, codes, dates, scheme_code=None, level=1):
             label = _scheme_label(selected, level)
             remark = {"scheme_code": selected, "scheme": label, "ind_code": ind_code,
                 "ind_name": name, "pit_policy": "research",
-                "availability_basis": hit.get("availability_basis") if hit else None}
+                "availability_basis": hit.get("availability_basis") if hit else None,
+                "classification_selection_basis": scheme.get("research_selection_basis"),
+                "classification_research_valid_from": scheme.get("research_valid_from"),
+                "classification_research_valid_to": scheme.get("research_valid_to"),
+                "classification_event_date": scheme.get("event_date")}
             digits = re.sub(r"\D", "", ind_code or "")
             records.append({"code": code, "query_date": local_time(at),
                 "effective_dt": pd.Timestamp(hit["valid_from"]) if hit else pd.NaT,

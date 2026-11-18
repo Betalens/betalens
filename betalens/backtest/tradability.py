@@ -10,7 +10,9 @@ def prepare(engine, feed_factory, error):
     engine._execution_block_rows=[];engine._execution_block_keys=set()
     engine._delist_rows=[];engine._valuation_adjustments=[];engine._delist_times={};engine._delist_dates={}
     engine._delist_closed=set()
-    engine._execution_volumes={(r['code'],r['trade_date']):r.get('volume') for r in engine.market_bars.to_dict('records')} if 'volume' in engine.market_bars else None
+    engine._normal_quote_gaps={};engine._market_gap_rows=[]
+    engine._execution_volumes={(code,day):volume for code,day,volume in
+        engine.market_bars[['code','trade_date','volume']].itertuples(index=False,name=None)} if 'volume' in engine.market_bars else None
     if not engine.check_trade_status or not engine.active_codes:return
     db=feed_factory(engine.trade_status_table)
     try:
@@ -26,13 +28,15 @@ def prepare(engine, feed_factory, error):
         if engine._status_daily.isna().any().any():
             missing=engine._status_daily.isna().stack();missing=missing[missing]
             raise error('停牌覆盖缺口，已中止回测: '+str(list(missing.index[:10])))
+        by_code=engine.market_bars.groupby('code',sort=False).indices
         for code in engine.active_codes:
-            panel=engine.market_bars[engine.market_bars.code.eq(code)]
+            panel=engine.market_bars.iloc[by_code.get(code,[])]
             priced=set(panel.loc[panel.close.notna() & panel.raw_close.notna(),'trade_date'])
             normal=engine._status_daily.index[engine._status_daily[code].eq(1)]
             missing=[d for d in normal if d not in priced]
-            if missing:
-                raise error('正常交易日缺少有效行情，不能寻找最近报价代替: '+code+' '+str(missing[:5]))
+            for day in missing:
+                engine._normal_quote_gaps.setdefault(day,set()).add(code)
+                engine._market_gap_rows.append({'datetime':day,'code':code,'reason':'normal_day_missing_quote'})
         # Preserve the old target-time presentation without allocating a long
         # table for every stock/day. Execution uses the full daily matrix.
         target=engine._status_daily.reindex(engine.weight.index.normalize())
@@ -47,7 +51,7 @@ def prepare(engine, feed_factory, error):
             engine._delist_dates[code]=retired
             if getattr(db,'pit_policy','research')=='strict':
                 raise error('last_tradable_close 使用事后退市信息，不能用于 strict 回测')
-            panel=engine.market_bars[engine.market_bars.code.eq(code)].copy()
+            panel=engine.market_bars.iloc[by_code.get(code,[])].copy()
             if panel.empty:continue
             good=panel.trade_date.lt(retired)&panel.close.notna()&panel.raw_close.notna()
             good &= panel.trade_date.map(lambda d: d in engine._status_daily.index and engine._status_daily.at[d,code]==1)
@@ -64,6 +68,8 @@ def prepare(engine, feed_factory, error):
 
 def permitted(engine,code,at,order):
     if not engine.check_trade_status:return True
+    if engine._values.get(code,0)==0 and order['target_weight']==0:
+        return True  # A flat no-op cannot trade, even when there is no quote.
     day=at.normalize()
     value=engine._status_daily.at[day,code] if day in engine._status_daily.index else None
     reason='suspended' if value==0 else 'not_listed' if value==-1 else 'unknown' if value is None or pd.isna(value) else None
@@ -106,6 +112,7 @@ def delisting_events(engine,at):
 
 
 def finish(engine):
+    engine.market_data_gaps=pd.DataFrame(engine._market_gap_rows,columns=['datetime','code','reason'])
     engine.execution_blocks=pd.DataFrame(engine._execution_block_rows,columns=['datetime','code','order_id','reason'])
     engine.delist_events=pd.DataFrame(engine._delist_rows,columns=['datetime','code','reason','delist_date','uses_hindsight'])
     engine.valuation_adjustments=pd.DataFrame(engine._valuation_adjustments,columns=['datetime','code','reason','value_before','value_after','pnl','cash_change'])
@@ -113,4 +120,7 @@ def finish(engine):
                              'suspension':'any_suspension' if engine.check_trade_status else 'disabled',
                              'unknown':'raise','delist_policy':'last_tradable_close',
                              'delist_untradable':'write_down_zero','uses_hindsight':bool(engine._delist_dates)}
+    engine.execution_policy.update(quote_gap_policy='raise_when_exposed',
+                                   unexposed_quote_gap_count=len(engine._market_gap_rows),
+                                   noop_target_count=getattr(engine,'_noop_targets',0))
     engine.nav.attrs.update(execution_policy=engine.execution_policy)

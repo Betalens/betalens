@@ -8,9 +8,30 @@ from .query import _codes, _query_fields
 from .readers import get_reader, require_columns
 
 
+def year_ranges(start_date, end_date):
+    """Disjoint business-date windows, preserving the original inclusive range."""
+    begin = local_time(timestamp(start_date)).date()
+    end = local_time(timestamp(end_date)).date()
+    while begin <= end:
+        stop = min(end, begin.replace(month=12, day=31))
+        yield begin, stop
+        begin = stop + pd.Timedelta(days=1)
+        begin = begin.date() if hasattr(begin, 'date') else begin
+
+
 def query_daily_market(source, table_name, codes=None, start_date=None, end_date=None,
                        metrics=("close",), *, as_of=None, filters=None):
     reader = get_reader(source)
+    if start_date is not None and end_date is not None:
+        windows = list(year_ranges(start_date, end_date))
+        if len(windows) > 1:
+            metrics = [metrics] if isinstance(metrics, str) else list(metrics)
+            # PG keeps one REPEATABLE READ snapshot across bounded requests.
+            # Each request stays below normal SQL/HTTP time and memory limits.
+            with reader.snapshot():
+                frames = [query_daily_market(source, table_name, codes, lo, hi, metrics,
+                                             as_of=as_of, filters=filters) for lo, hi in windows]
+            return pd.concat(frames, ignore_index=True).sort_values(['trade_date', 'code', 'metric']).reset_index(drop=True)
     policy = getattr(source, "pit_policy", "research")
     metrics = [metrics] if isinstance(metrics, str) else list(dict.fromkeys(metrics))
     if not metrics:
@@ -30,13 +51,21 @@ def query_daily_market(source, table_name, codes=None, start_date=None, end_date
                 predicates.append(("trade_date", operator, local_time(timestamp(value)).date()))
         rows = reader.rows(table_name, list(fields), predicates)
     result, seen = [], {}
+    business_dates, available_times = {}, {}
     for row in rows:
         if not available(row, as_of, policy):
             continue
+        day, at = row['trade_date'], row['available_at']
+        if day not in business_dates:
+            business_dates[day] = pd.Timestamp(day)
+        if at not in available_times:
+            if len(available_times) >= 1024:
+                available_times.clear()
+            available_times[at] = local_time(at)
         for metric in metrics:
-            record = dict(code=row["security_code"], trade_date=pd.Timestamp(row["trade_date"]),
+            record = dict(code=row["security_code"], trade_date=business_dates[day],
                           metric=metric, value=float(row[metric]) if row[metric] is not None else float("nan"),
-                          available_at=local_time(row["available_at"]), asset_type=row["asset_type"],
+                          available_at=available_times[at], asset_type=row["asset_type"],
                           availability_basis=row["availability_basis"], data_quality_status=row["data_quality_status"],
                           pit_policy=policy)
             key = (record["code"], record["trade_date"], metric)

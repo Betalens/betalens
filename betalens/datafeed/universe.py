@@ -27,11 +27,13 @@ def _snapshots(reader, index_code):
     return groups
 
 
-def _snapshot_at(groups, at, policy="research"):
+def _snapshot_at(groups, at, policy="research", *, allow_missing=False):
     day = local_time(at).date()
     candidates = [d for d, rows in groups.items() if d <= day and rows and all(available(row, at, policy) for row in rows)
                   and all(r["snapshot_complete"] == 1 for r in rows)]
     if not candidates:
+        if allow_missing:
+            return None, []
         raise PITUnavailableError("查询时点没有历史可知的指数完整快照")
     selected = max(candidates)
     rows = groups[selected]
@@ -45,7 +47,9 @@ def _snapshot_at(groups, at, policy="research"):
 
 
 def get_index_universe_panel(source, index_code, dates, table_name=DEFAULT_TABLE,
-                             metric=DEFAULT_METRIC, *, pit_policy=None):
+                             metric=DEFAULT_METRIC, *, pit_policy=None, allow_missing=False):
+    if not isinstance(allow_missing, bool):
+        raise ValueError("allow_missing 必须是布尔值")
     policy = resolve_policy(source, pit_policy)
     if table_name != DEFAULT_TABLE or metric != DEFAULT_METRIC:
         raise NotImplementedError("指数成分查询仅支持 index_membership/universe")
@@ -57,7 +61,29 @@ def get_index_universe_panel(source, index_code, dates, table_name=DEFAULT_TABLE
     reader = get_reader(source)
     with reader.snapshot():
         groups = _snapshots(reader, index_code)
-    return {local_time(timestamp(d)).date(): set(_snapshot_at(groups, timestamp(d), policy)[1]) for d in dates}
+    # Availability labels and complete membership sets are invariant within
+    # this database snapshot. Evaluate them once per historical snapshot,
+    # rather than once per constituent × snapshot × requested trading day.
+    eligible = []
+    for day, rows in groups.items():
+        if rows and all(r['snapshot_complete'] == 1 and available(r, None, policy) for r in rows):
+            cutoff = max(timestamp(r['available_at'], stored=True) for r in rows)
+            eligible.append((day, cutoff, rows))
+    validated, result = {}, {}
+    for value in dates:
+        at = timestamp(value)
+        day = local_time(at).date()
+        candidates = [item for item in eligible if item[0] <= day and item[1] <= at]
+        if not candidates:
+            if not allow_missing:
+                raise PITUnavailableError("查询时点没有历史可知的指数完整快照")
+            result[day] = set()
+            continue
+        selected, _, rows = max(candidates, key=lambda item: item[0])
+        if selected not in validated:
+            validated[selected] = set(_snapshot_at({selected: rows}, at, policy)[1])
+        result[day] = set(validated[selected])
+    return result
 
 
 def get_index_universe_date(source, index_code, date, table_name=DEFAULT_TABLE,

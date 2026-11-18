@@ -238,6 +238,7 @@ class ClickHouseReader:
         if not sql.lstrip().upper().startswith("SELECT "):
             raise ValueError("订阅连接只执行 SELECT")
         query_params = {"database": self.namespace, "readonly": "1",
+                        "max_final_threads": "1", "max_block_size": "1024",
                         "max_execution_time": str(max(1, self.config.get("statement_timeout_ms", 120000) // 1000)),
                         "output_format_json_quote_64bit_integers": "1"}
         query_params.update({"param_" + key: value for key, value in (params or {}).items()})

@@ -142,9 +142,10 @@ class BacktestBase:
             self.market_bars = db.query_backtest_bars(self.codes, self.start.normalize(), self._explicit_end, self._metrics) if self.codes else pd.DataFrame()
             self._validate_bars()
             self._quote_times = {c: [] for c in self.active_codes}
-            for row in self.market_bars.to_dict("records"):
-                if row["code"] in self._quote_times and pd.notna(row.get(self.metric)):
-                    self._quote_times[row["code"]].append(row["trade_date"] + self._clocks[self.metric])
+            if not self.market_bars.empty:
+                quoted = self.market_bars.loc[self.market_bars[self.metric].notna() & self.market_bars.code.isin(self.active_codes)]
+                for code, group in quoted.groupby('code', sort=False):
+                    self._quote_times[code] = (group.trade_date + self._clocks[self.metric]).tolist()
             if self._explicit_end is None:
                 candidates = [self.weight.index[-1].normalize() + self._clocks["close"]]
                 for code in self.active_codes:
@@ -157,7 +158,7 @@ class BacktestBase:
             self.trade_days = pd.DatetimeIndex(db.query_backtest_calendar(self.start.normalize(), self.end.normalize())).normalize().sort_values().unique()
         finally:
             db.close()
-        self._markets = {r["code"]: r.get("market") for r in self.market_bars.to_dict("records")}
+        self._markets = dict(zip(self.market_bars.code, self.market_bars.market)) if not self.market_bars.empty else {}
         self.price_audit = self.market_bars.copy()
 
     def _validate_bars(self):
@@ -168,22 +169,30 @@ class BacktestBase:
         if not required.issubset(self.market_bars.columns):
             raise BacktestDataError(f"成对行情缺少字段: {sorted(required - set(self.market_bars.columns))}")
         self.market_bars = self.market_bars.copy()
-        self.market_bars["trade_date"] = self.market_bars["trade_date"].map(lambda t: _local(t).normalize())
+        dates = self.market_bars['trade_date']
+        if pd.api.types.is_datetime64_any_dtype(dates.dtype):
+            if dates.dt.tz is not None:
+                dates = dates.dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)
+            self.market_bars['trade_date'] = dates.dt.normalize()
+        else:
+            self.market_bars['trade_date'] = dates.map(lambda t: _local(t).normalize())
         if self.market_bars.duplicated(["code", "trade_date"]).any():
             raise BacktestDataError("行情存在重复的证券交易日")
         self.market_bars = self.market_bars.sort_values(["trade_date", "code"])
-        for row in self.market_bars.to_dict("records"):
-            factor = float(row["adjustment_factor"])
-            if not np.isfinite(factor) or factor <= 0:
-                raise BacktestDataError("复权因子必须为有限正数")
-            for metric in self._metrics:
-                adjusted, raw = row[metric], row["raw_" + metric]
-                if pd.isna(adjusted) and pd.isna(raw):
-                    continue
-                if not (pd.notna(adjusted) and pd.notna(raw) and np.isfinite(adjusted) and np.isfinite(raw) and adjusted > 0 and raw > 0):
-                    raise BacktestDataError("原始与后复权行情必须为成对的有限正数")
-                if not np.isclose(adjusted, raw * factor, rtol=1e-8, atol=1e-10):
-                    raise BacktestDataError("原始价、后复权价和复权因子不一致")
+        factors = self.market_bars.adjustment_factor.to_numpy(dtype=float)
+        if not (np.isfinite(factors) & (factors > 0)).all():
+            raise BacktestDataError("复权因子必须为有限正数")
+        for metric in self._metrics:
+            adjusted = self.market_bars[metric].to_numpy(dtype=float)
+            raw = self.market_bars['raw_' + metric].to_numpy(dtype=float)
+            absent = np.isnan(adjusted) & np.isnan(raw)
+            valid = np.isfinite(adjusted) & np.isfinite(raw) & (adjusted > 0) & (raw > 0)
+            if not (absent | valid).all():
+                raise BacktestDataError("原始与后复权行情必须为成对的有限正数")
+            with np.errstate(over='ignore', invalid='ignore'):
+                consistent = np.isclose(adjusted, raw * factors, rtol=1e-8, atol=1e-10)
+            if not (absent | consistent).all():
+                raise BacktestDataError("原始价、后复权价和复权因子不一致")
 
     def _new_order(self, code, ts, weight, metric, source="strategy", event_id=None, cash_weight=0.0):
         order = dict(order_id=len(self._order_rows) + 1, code=code, target_ts=ts,
@@ -320,6 +329,13 @@ class BacktestBase:
         self._rebalance_snapshots[ts] = (equity, dict(self._values), self._cash, dict(self._marks), dict(self._raw_marks))
 
     def _snapshot(self, ts, fresh_close):
+        if ts >= ts.normalize() + self._clocks['close']:
+            for code in self._normal_quote_gaps.get(ts.normalize(), ()):
+                pending = self._pending.get(code)
+                exposed = self._values[code] != 0 or (pending is not None and pending['target_weight'] != 0
+                           and pending['target_ts'] <= ts.normalize() + self._clocks['close'])
+                if exposed:
+                    raise BacktestDataError('正常交易日缺少有效行情，不能寻找最近报价代替: '+code+' '+str(ts.normalize()))
         equity = self._equity()
         if equity < 0:
             raise BacktestDataError(f"账户净资产为负: {ts}")
@@ -347,6 +363,7 @@ class BacktestBase:
         self._pnl = dict.fromkeys(self.codes, 0.0)
         self._fees = dict.fromkeys(self.codes, 0.0)
         self._pending, self._order_rows, self._trade_rows = {}, [], []
+        self._noop_targets = 0
         self._settlement_rows, self._valuation_rows = [], []
         self._rebalance_snapshots = {}
         self._daily_values, self._daily_weights, self._daily_pnls = {}, {}, {}
@@ -357,11 +374,16 @@ class BacktestBase:
         for ts, row in self.effective_target_weight.iterrows():
             if ts <= self.end:
                 events[ts]["signals"].append(row)
-        for row in self.market_bars.to_dict("records"):
-            for metric in self._metrics:
-                ts = row["trade_date"] + self._clocks[metric]
-                if self.start.normalize() <= ts <= self.end and pd.notna(row[metric]):
-                    events[ts]["quotes"][(row["code"], metric)] = (float(row[metric]), float(row["raw_" + metric]), float(row["adjustment_factor"]))
+        fields = ['code', 'trade_date', 'adjustment_factor'] + [key for m in self._metrics for key in (m, 'raw_' + m)]
+        clocks = {(pd.Timestamp(day), metric):pd.Timestamp(day)+self._clocks[metric]
+                  for day in self.market_bars.trade_date.unique() for metric in self._metrics} if not self.market_bars.empty else {}
+        for row in self.market_bars.reindex(columns=fields).itertuples(index=False,name=None):
+            code, day, factor = row[:3]
+            for i, metric in enumerate(self._metrics):
+                ts = clocks[day,metric]
+                adjusted, raw = row[3+2*i:5+2*i]
+                if self.start.normalize() <= ts <= self.end and pd.notna(adjusted):
+                    events[ts]["quotes"][(code,metric)] = (float(adjusted),float(raw),float(factor))
         for day in self.trade_days:
             ts = day + self._clocks["close"]
             if ts <= self.end:
@@ -385,8 +407,12 @@ class BacktestBase:
             from .tradability import delisting_events
             delisting_events(self, ts)
             for row in event["signals"]:
+                signal_equity = self._equity()
                 for code in self.active_codes:
-                    if code in self._delist_closed or self._equity() == 0:
+                    if code in self._delist_closed or signal_equity == 0:
+                        continue
+                    if row[code] == 0 and self._values[code] == 0 and code not in self._pending and self._risk.accepts(code,ts):
+                        self._noop_targets += 1
                         continue
                     order = self._new_order(code, ts, row[code], self.metric, cash_weight=row["cash"])
                     if not self._risk.accepts(code, ts):

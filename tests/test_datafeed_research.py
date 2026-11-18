@@ -13,6 +13,25 @@ from betalens.datafeed import query
 from betalens.datafeed.industry import query_industry
 from betalens.datafeed.reference import calendar_days
 from betalens.datafeed.universe import get_index_universe
+
+
+def test_panel_can_explicitly_mask_unavailable_prefix_without_lookahead():
+    from betalens.datafeed.universe import get_index_universe_panel
+    reader = research_reader()
+    reader.types['index_membership'] = {'index_code': 'text', 'security_code': 'text', 'trade_date': 'date',
+        'snapshot_complete': 'integer', 'snapshot_member_count': 'integer', 'available_at': 'timestamp',
+        'availability_basis': 'text', 'data_quality_status': 'text'}
+    reader.tables['index_membership'] = [dict(index_code='I', security_code='A', trade_date=date(2024, 1, 2),
+        snapshot_complete=1, snapshot_member_count=1,
+        **evidence('2024-01-03', availability_basis='next_calendar_day_assumed'))]
+    dates = ['2024-01-02', '2024-01-03']
+    with pytest.raises(PITUnavailableError):
+        get_index_universe_panel(reader, 'I', dates)
+    panel = get_index_universe_panel(reader, 'I', dates, allow_missing=True)
+    assert panel == {date(2024, 1, 2): set(), date(2024, 1, 3): {'A'}}
+    reader.tables['index_membership'][0]['snapshot_member_count'] = 2
+    with pytest.raises(PITUnavailableError, match='不完整'):
+        get_index_universe_panel(reader, 'I', dates, allow_missing=True)
 from datafeed_support import MemoryReader, market_reader, quote, evidence, NAME_TYPES
 
 

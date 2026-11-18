@@ -168,6 +168,10 @@ def neutralize_factor(
         controls['log_mktcap'] = log_market_cap
 
     aligned = pd.concat([factor_series.rename('y'), controls], axis=1).dropna()
+    if industry_labels is not None:
+        # get_dummies encodes a missing label as all zero, which would otherwise
+        # assign it to the omitted base industry and contaminate that regression.
+        aligned = aligned.loc[industry_labels.reindex(aligned.index).notna()]
     # 样本不足以稳定估计：跳过，返回原序列并标记 skipped
     if len(aligned) < controls.shape[1] + 5:
         return _ret(factor_series)

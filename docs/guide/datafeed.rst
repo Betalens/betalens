@@ -83,6 +83,13 @@ filters 是物理字段到非空标量的字典，仅表示相等条件。
 精确版本示例为 SW2014、SW2021、CITICS；中文复合名称、exact 开关和 CITIC 拼写兼容已移除。
 研究模式未指定 scheme_code 时，只考虑申万：选择观察时点已可得且已生效的最新方案。
 方案日期从 industry_scheme_dim 读取，不解析方案名称，不按当前年份猜测版本。
+显式研究口径可使用 ``research_valid_from/research_valid_to`` 左闭右开区间选择版本，
+其 ``research_selection_basis`` 必须为已登记的
+``source_version_intervals;retrospective_research_only``。
+本地 2005 年起的追溯研究窗口为 SW2014 至 2021-12-13 之前、SW2021 自该日起；
+中信独立查询。窗口与真实方案发布时间、成员公开时间分开保存；
+2005 年使用 SW2014 是追溯研究，不代表当年已公开该版本。
+显式请求已退出研究窗口的版本会报错，新版本标签缺失不回退旧版。
 各层级共用同一方案选择；公司归属采用 [valid_from, valid_to)，缺失归属留空，重叠报错。
 源端行业层级字段为 L1/L2/L3，查询 level 分别为整数 1/2/3。
 一次性补录的方案日期是研究假设，不升级为严格内容版本证明；SW2014 归属未下载时仍为空。
@@ -141,6 +148,8 @@ exchange 使用精确 SSE/SZSE/BSE，默认 SSE；不保留 SHSE 别名。
 缺自然日、范围证据不足及超出覆盖范围时不会推定休市或使用在线日历。
 
 指数面板 get_index_universe_panel 的键为 date，因此仅接受 YYYY-MM-DD 或 date。
+默认在没有可知完整快照时拒绝查询；显式 ``allow_missing=True`` 将这些日期保留为空集合，
+用于完整历史研究的预热前缀掩码，不会从未来快照补成分；已存在快照的完整性冲突仍报错。
 传入 datetime（含午夜 Timestamp）明确报错，防止两个日内观察结果覆盖同一日期键。
 日内观察使用 get_index_universe 或 get_index_universe_date 的单时点接口。
 

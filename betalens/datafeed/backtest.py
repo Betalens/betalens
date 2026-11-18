@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from math import isfinite
 
 from .contracts import available, local_time, timestamp, VersionConflictError
 from .readers import get_reader, identifier, require_columns
@@ -18,6 +19,13 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
     reader = get_reader(source)
     policy = getattr(source, "pit_policy", "research")
     metrics = list(dict.fromkeys([identifier(m) for m in metrics] + ["close"]))
+    if end_date is not None:
+        from .daily import year_ranges
+        windows = list(year_ranges(start_date, end_date))
+        if len(windows) > 1:
+            with reader.snapshot():
+                frames = [query_backtest_bars(source, table_name, codes, lo, hi, metrics) for lo, hi in windows]
+            return pd.concat(frames, ignore_index=True).sort_values(['trade_date', 'code']).reset_index(drop=True)
     columns = {"security_code": "text", "asset_type": "text", "trade_date": "date",
                "volume": "numeric",
                "adjustment_factor": "numeric", "available_at": "timestamp",
@@ -40,19 +48,27 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
             raise VersionConflictError("股票板块冲突: " + code)
         markets[code] = market
     records, selected = [], {}
+    business_dates, available_times = {}, {}
     for row in rows:
         if not available(row, policy=policy):
             continue
         if row["asset_type"] != "stock":
             raise ValueError("整数成交目前仅支持沪深A股: " + row["security_code"])
-        record = {"code": row["security_code"], "trade_date": pd.Timestamp(row["trade_date"]),
+        day, at = row['trade_date'], row['available_at']
+        if day not in business_dates:
+            business_dates[day] = pd.Timestamp(day)
+        if at not in available_times:
+            if len(available_times) >= 1024:
+                available_times.clear()
+            available_times[at] = local_time(at)
+        record = {"code": row["security_code"], "trade_date": business_dates[day],
                   "volume": float(row['volume']) if row.get('volume') is not None else np.nan,
                   "market": markets.get(row["security_code"]),
-                  "available_at": local_time(row["available_at"]),
+                  "available_at": available_times[at],
                   "availability_basis": row["availability_basis"],
                   "data_quality_status": row["data_quality_status"], "pit_policy": policy}
         factor = float(row["adjustment_factor"]) if row["adjustment_factor"] is not None else np.nan
-        if not np.isfinite(factor) or factor <= 0:
+        if not isfinite(factor) or factor <= 0:
             raise ValueError("后复权行情缺少有效复权因子: " + record["code"])
         record["adjustment_factor"] = factor
         for metric in metrics:
@@ -63,9 +79,10 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
             if adjusted is None or raw is None:
                 raise ValueError("后复权价格与原始价格必须成对: " + metric)
             adjusted, raw = float(adjusted), float(raw)
-            if not (np.isfinite(adjusted) and np.isfinite(raw) and adjusted > 0 and raw > 0):
+            if not (isfinite(adjusted) and isfinite(raw) and adjusted > 0 and raw > 0):
                 raise ValueError("回测价格必须为有限正数: " + metric)
-            if not np.isclose(adjusted, raw * factor, rtol=1e-8, atol=1e-10):
+            expected = raw * factor
+            if not isfinite(expected) or abs(adjusted - expected) > 1e-10 + 1e-8 * abs(expected):
                 raise ValueError("后复权价格、原始价和复权因子不一致: " + record["code"])
             record[metric], record["raw_" + metric] = adjusted, raw
         key = (record["code"], record["trade_date"])
