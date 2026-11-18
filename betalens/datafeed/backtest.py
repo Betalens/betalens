@@ -19,18 +19,19 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
     reader = get_reader(source)
     policy = getattr(source, "pit_policy", "research")
     metrics = list(dict.fromkeys([identifier(m) for m in metrics] + ["close"]))
-    if end_date is not None:
-        from .daily import year_ranges
-        windows = list(year_ranges(start_date, end_date))
-        if len(windows) > 1:
-            with reader.snapshot():
-                frames = [query_backtest_bars(source, table_name, codes, lo, hi, metrics) for lo, hi in windows]
-            return pd.concat(frames, ignore_index=True).sort_values(['trade_date', 'code']).reset_index(drop=True)
+    codes = list(codes)
     columns = {"security_code": "text", "asset_type": "text", "trade_date": "date",
                "volume": "numeric",
                "adjustment_factor": "numeric", "available_at": "timestamp",
                "availability_basis": "text", "data_quality_status": "text"}
     columns.update({key: "numeric" for m in metrics for key in (m, "raw_" + m)})
+    if end_date is not None:
+        from .daily import market_windows
+        windows = market_windows(reader, table_name, codes, start_date, end_date, columns)
+        if len(windows) > 1:
+            with reader.snapshot():
+                frames = [query_backtest_bars(source, table_name, codes, lo, hi, metrics) for lo, hi in windows]
+            return pd.concat(frames, ignore_index=True).sort_values(['trade_date', 'code']).reset_index(drop=True)
     filters = [("security_code", "IN", list(codes)),
                ("trade_date", ">=", local_time(timestamp(start_date)).date())]
     if end_date is not None:

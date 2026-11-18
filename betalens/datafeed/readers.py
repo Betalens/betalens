@@ -4,9 +4,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal, localcontext
+from functools import lru_cache
 from numbers import Real
 import json
+import logging
 import re
+import time
+import uuid
 
 import pandas as pd
 import psycopg2.extras
@@ -14,6 +18,12 @@ import requests
 
 from .contracts import DatafeedError, SchemaError, timestamp, calendar_date, integer
 from .pool import get_read_pool
+from .budget import current_query_gate
+
+
+_LOGGER = logging.getLogger(__name__)
+MARKET_TABLES = frozenset({"market_daily_raw", "market_daily_post_adjusted"})
+MARKET_SORTING_KEY = ("asset_type", "security_code", "trade_date")
 
 
 def identifier(value):
@@ -105,7 +115,9 @@ def select_sql(reader, table, columns, filters=(), order=(), limit=None):
     fields = ",".join(quote + identifier(c) + quote for c in (columns or names))
     relation = quote + reader.namespace + quote + "." + quote + identifier(table) + quote
     sql = f"SELECT {fields} FROM {relation}" + (" FINAL" if reader.backend == "clickhouse" else "")
-    params, clauses = {}, []
+    params, clauses, early = {}, [], []
+    prewhere = (reader.prewhere_columns(table)
+                if reader.backend == "clickhouse" and hasattr(reader, "prewhere_columns") else ())
     for column, operator, value in filters:
         if column not in names or operator not in {"=", "!=", "<", "<=", ">", ">=", "IN", "IS NOT NULL"}:
             raise ValueError("无效的内部查询条件")
@@ -142,7 +154,10 @@ def select_sql(reader, table, columns, filters=(), order=(), limit=None):
             placeholders.append("{" + key + ":" + typ + "}")
             params[key] = str(item)
         bound = "(" + ",".join(placeholders) + ")" if operator == "IN" else placeholders[0]
-        clauses.append(field + " " + operator + " " + bound)
+        target = early if column in prewhere else clauses
+        target.append(field + " " + operator + " " + bound)
+    if early:
+        sql += " PREWHERE " + " AND ".join(early)
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
     if order:
@@ -225,6 +240,8 @@ class ClickHouseReader:
         self.namespace = identifier(config["database"])
         self._columns = {}
         self._numeric_shapes = {}
+        self._prewhere = {}
+        self.last_query = None
         self.session = requests.Session()
         self.session.auth = (config["user"], config.get("password", ""))
 
@@ -237,20 +254,85 @@ class ClickHouseReader:
     def execute(self, sql, params=None):
         if not sql.lstrip().upper().startswith("SELECT "):
             raise ValueError("订阅连接只执行 SELECT")
-        query_params = {"database": self.namespace, "readonly": "1",
+        query_id = "datafeed-" + uuid.uuid4().hex
+        self.last_query = {"query_id": query_id, "queue_seconds": 0.0,
+                           "http_seconds": 0.0, "json_seconds": 0.0}
+        query_params = {"database": self.namespace, "readonly": "1", "query_id": query_id,
                         "max_final_threads": "1", "max_block_size": "1024",
+                        "optimize_move_to_prewhere_if_final": "0",
                         "max_execution_time": str(max(1, self.config.get("statement_timeout_ms", 120000) // 1000)),
                         "output_format_json_quote_64bit_integers": "1"}
         query_params.update({"param_" + key: value for key, value in (params or {}).items()})
+        gate = current_query_gate()
+        acquired = False
+        response = None
+        waiting = time.perf_counter()
+
+        def failure(category, code=None):
+            labels = {"quota": "并发配额不足", "timeout": "查询超时", "connection": "连接失败",
+                      "server": "服务端查询失败", "parse": "结果解析失败", "queue_timeout": "等待查询名额超时"}
+            self.last_query["category"] = category
+            return DatafeedError(f"ClickHouse 只读查询失败：{labels[category]} (query_id={query_id}, code={code})",
+                backend="clickhouse", query_id=query_id,
+                http_status=response.status_code if response is not None else None,
+                server_code=code, category=category)
+
         try:
-            response = self.session.post(self.config["url"], params=query_params,
-                data=(sql + " FORMAT JSONEachRow").encode(),
-                timeout=(self.config.get("connect_timeout", 5), self.config.get("statement_timeout_ms", 120000) / 1000 + 5))
-            response.raise_for_status()
-            return [json.loads(line, parse_float=Decimal) for line in response.text.splitlines() if line.strip()]
-        except (requests.RequestException, ValueError):
-            # HTTP errors can contain credentials, source rows and query params.
-            raise DatafeedError("ClickHouse 只读查询失败或超时") from None
+            if gate is not None:
+                acquired = gate.acquire(timeout=self.config.get("statement_timeout_ms", 120000) / 1000)
+                self.last_query["queue_seconds"] = time.perf_counter() - waiting
+                if not acquired:
+                    raise failure("queue_timeout")
+            started = time.perf_counter()
+            try:
+                response = self.session.post(self.config["url"], params=query_params,
+                    data=(sql + " FORMAT JSONEachRow").encode(),
+                    timeout=(self.config.get("connect_timeout", 5), self.config.get("statement_timeout_ms", 120000) / 1000 + 5))
+            finally:
+                self.last_query["http_seconds"] = time.perf_counter() - started
+            # requests has consumed the response body; parsing needs no DB slot.
+            if acquired:
+                gate.release()
+                acquired = False
+            if not response.ok:
+                raw_code = response.headers.get("X-ClickHouse-Exception-Code", "")
+                match = re.match(r"\s*Code:\s*(\d+)\b", response.text[:64])
+                code = int(raw_code) if re.fullmatch(r"\d+", raw_code) else int(match[1]) if match else None
+                raise failure("quota" if code == 202 else "timeout" if code == 159 else "server", code)
+            started = time.perf_counter()
+            try:
+                return [json.loads(line, parse_float=Decimal) for line in response.text.splitlines() if line.strip()]
+            finally:
+                self.last_query["json_seconds"] = time.perf_counter() - started
+        except requests.Timeout:
+            raise failure("timeout") from None
+        except requests.RequestException:
+            raise failure("connection") from None
+        except ValueError:
+            # Never expose an HTTP body, URL, source row or bound parameters.
+            raise failure("parse") from None
+        finally:
+            if acquired:
+                gate.release()
+            _LOGGER.debug("CH query %s", self.last_query)
+
+    def prewhere_columns(self, table):
+        if table not in MARKET_TABLES:
+            return ()
+        if table not in self._prewhere:
+            self._prewhere[table] = ()
+            try:
+                rows = self.execute("SELECT engine,sorting_key FROM system.tables "
+                    "WHERE database={db:String} AND name={table:String}",
+                    {"db": self.namespace, "table": table})
+            except DatafeedError as exc:
+                _LOGGER.debug("CH layout unavailable: query_id=%s category=%s", exc.query_id, exc.category)
+            else:
+                if len(rows) == 1:
+                    key = tuple(part.strip().strip('`') for part in rows[0]["sorting_key"].split(','))
+                    if rows[0]["engine"] == "ReplacingMergeTree" and key == MARKET_SORTING_KEY:
+                        self._prewhere[table] = key
+        return self._prewhere[table]
 
     def columns(self, table):
         identifier(table)
@@ -281,15 +363,21 @@ def get_reader(value):
 
 def typed_rows(reader, table, rows):
     types = reader.columns(table)
+
+    @lru_cache(maxsize=8192)
+    def temporal(kind, value):
+        return (timestamp(value, stored=True).to_pydatetime() if kind == "timestamp"
+                else date.fromisoformat(value))
+
     for row in rows:
         for key, value in row.items():
             if value is None:
                 continue
             kind = types[key]
             if kind == "timestamp":
-                row[key] = timestamp(value, stored=True).to_pydatetime()
+                row[key] = temporal(kind, value)
             elif kind == "date" and not isinstance(value, date):
-                row[key] = date.fromisoformat(value)
+                row[key] = temporal(kind, value)
             elif kind == "integer":
                 row[key] = int(value)
             elif kind == "numeric":

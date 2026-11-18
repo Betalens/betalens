@@ -17,9 +17,10 @@ import traceback
 import uuid
 import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from copy import deepcopy
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
@@ -313,6 +314,8 @@ class MiningData:
     universe: list[str]
     industry_by_scheme: dict[str, pd.DataFrame] = field(default_factory=dict)
     cache_manifest_path: str | None = None
+    auxiliary_inputs: dict[str, pd.DataFrame] = field(default_factory=dict)
+    input_contract: dict[str, Any] = field(default_factory=dict)
 
 
 class CandidateEvaluation(list):
@@ -510,10 +513,11 @@ def _effective_workers(requested: int, data: MiningData, ratio: float) -> int:
     total, available = _system_memory()
     if not total or not available or ratio <= 0:
         return min(requested, cpu_budget)
-    frames = [*data.inputs.values(), data.price, data.execution_price, *data.industry_by_scheme.values()]
+    frames = [*data.inputs.values(), data.price, data.execution_price,
+              *data.industry_by_scheme.values(), *data.auxiliary_inputs.values()]
     if data.trade_status is not None:
         frames.append(data.trade_status)
-    per_worker = max(1, sum(_frame_bytes(value) for value in frames))
+    per_worker = max(1, 2 * sum(_frame_bytes(value) for value in frames))
     budget = min(int(total * min(float(ratio), 1.0)), int(available * 0.85))
     return max(1, min(requested, cpu_budget, budget // per_worker))
 
@@ -534,44 +538,50 @@ def _worker_thread_limits():
             os.environ.pop(name, None)
 
 
-def _fetch_daily_wide(metric: str, universe: Sequence[str], start: str, end: str, table: str, *, filters=None) -> pd.DataFrame:
+def _fetch_daily_wides(metrics: Sequence[str], universe: Sequence[str], start: str, end: str,
+                       table: str, *, filters=None) -> dict[str, pd.DataFrame]:
     from betalens.datafeed import Datafeed
 
     started = time.perf_counter()
     _LOGGER.info(
         "开始查询行情数据：数据表=%s，字段=%s，日期=%s 至 %s，证券数=%d",
         table,
-        metric,
+        ",".join(metrics),
         start,
         end,
         len(universe),
     )
     data = Datafeed(table)
     try:
-        with _heartbeat("data.query", table=table, metric=metric):
-            result = data.query_daily_market(codes=list(universe), start_date=start, end_date=end, metrics=[metric], filters=filters)
+        with _heartbeat("data.query", table=table, metric=",".join(metrics)):
+            result = data.query_daily_market(codes=list(universe), start_date=start, end_date=end,
+                                             metrics=list(dict.fromkeys(metrics)), filters=filters)
     finally:
         data.close()
     if result.empty:
         _LOGGER.warning(
             "行情数据查询结果为空：数据表=%s，字段=%s，耗时=%s",
             table,
-            metric,
+            ",".join(metrics),
             _elapsed(started),
         )
-        return pd.DataFrame()
+        return {metric: pd.DataFrame() for metric in metrics}
     from betalens.datafeed.daily import daily_wide
-    wide = daily_wide(result, metric)
+    wides = {metric: daily_wide(result, metric) for metric in metrics}
     _LOGGER.info(
         "行情数据查询完成：数据表=%s，字段=%s，原始记录=%d行，宽表=%d行 x %d列，耗时=%s",
         table,
-        metric,
+        ",".join(metrics),
         len(result),
-        wide.shape[0],
-        wide.shape[1],
+        next(iter(wides.values())).shape[0],
+        next(iter(wides.values())).shape[1],
         _elapsed(started),
     )
-    return wide
+    return wides
+
+
+def _fetch_daily_wide(metric: str, universe: Sequence[str], start: str, end: str, table: str, *, filters=None):
+    return _fetch_daily_wides([metric], universe, start, end, table, filters=filters)[metric]
 
 
 def _align_daily_wides(wides: Mapping[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
@@ -584,6 +594,7 @@ def _fetch_industry_wide(scheme: dict, universe: Sequence[str], dates: Sequence[
 
     started = time.perf_counter()
     pieces = []
+    reference_blocks = []
     data = Datafeed("stock_industry_membership_versions")
     try:
         days = list(dict.fromkeys(pd.Timestamp(day).date() for day in dates))
@@ -597,6 +608,8 @@ def _fetch_industry_wide(scheme: dict, universe: Sequence[str], dates: Sequence[
         )
         for offset in range(0, len(days), 30):
             value = data.query_industry(codes=list(universe), dates=days[offset:offset + 30], **scheme)
+            if value is not None and value.attrs:
+                reference_blocks.append(deepcopy(value.attrs))
             if value is not None and not value.empty:
                 pieces.append(value[["query_date", "code", "ind_name"]])
             completed = offset // 30 + 1
@@ -612,12 +625,17 @@ def _fetch_industry_wide(scheme: dict, universe: Sequence[str], dates: Sequence[
         data.close()
     if not pieces:
         _LOGGER.warning("行业标签查询结果为空：行业体系=%s，耗时=%s", scheme, _elapsed(started))
-        return pd.DataFrame(index=index, columns=universe, dtype=object)
+        output = pd.DataFrame(index=index, columns=universe, dtype=object)
+        if reference_blocks:
+            output.attrs["reference_blocks"] = reference_blocks
+        return output
     labels = pd.concat(pieces, ignore_index=True)
     labels["query_date"] = pd.to_datetime(labels["query_date"]).dt.normalize()
     pivot = labels.pivot_table(index="query_date", columns="code", values="ind_name", aggfunc="last")
     output = pivot.reindex(index=index.normalize(), columns=universe)
     output.index = index
+    if reference_blocks:
+        output.attrs["reference_blocks"] = reference_blocks
     _LOGGER.info(
         "行业标签查询完成：行业体系=%s，结果=%d行 x %d列，耗时=%s",
         scheme,
@@ -678,18 +696,8 @@ def _build_pit(dates: Sequence[Any], index_code: str) -> dict[Any, set[str]]:
     try:
         total = len(dates)
         _LOGGER.info("开始构建时点证券池：指数=%s，交易日=%d", index_code, total)
-        for position, day in enumerate(dates, 1):
-            stamp = pd.Timestamp(day)
-            result[stamp.date()] = set(data.get_index_universe(index_code, stamp.strftime("%Y-%m-%d")))
-            if _progress_due(position, total, updates=20):
-                _LOGGER.info(
-                    "时点证券池构建进度：指数=%s，已完成%d/%d日，当前日期=%s，耗时=%s",
-                    index_code,
-                    position,
-                    total,
-                    stamp.strftime("%Y-%m-%d"),
-                    _elapsed(started),
-                )
+        result = data.get_index_universe_panel(index_code,
+            [pd.Timestamp(day).date() for day in dates], allow_missing=False)
     finally:
         data.close()
     securities = len({code for values in result.values() for code in values})
@@ -749,7 +757,7 @@ def _cache_signature(
         if value is not None and str(value).strip()
     })
     payload = {
-        "schema": 7,
+        "schema": 8,
         "dataset_version": cache_config.get("dataset_version", "default"),
         "start": start,
         "end": end,
@@ -763,6 +771,9 @@ def _cache_signature(
         "winsorize_n": getattr(factor, "winsorize_n", 3.0),
         "standardize_method": getattr(factor, "standardize_method", None),
         "neutralize": getattr(factor, "neutralize", None),
+        "use_mktcap": getattr(factor, "use_mktcap", False),
+        "use_industry": getattr(factor, "use_industry", False),
+        "mask_inputs_by_pit": getattr(factor, "mask_inputs_by_pit", False),
         "execution_price_field": getattr(factor, "backtest_metric", "close"),
         "valuation_price_field": "close",
         "universe": sorted(map(str, universe)),
@@ -792,7 +803,7 @@ def _slice_data(data: MiningData, start: Any, end: Any) -> MiningData:
     pit = None
     if data.pit is not None:
         pit = {
-            day: values
+            day: set(values)
             for day, values in data.pit.items()
             if start_day <= pd.Timestamp(day).date() <= end_day
         }
@@ -808,6 +819,8 @@ def _slice_data(data: MiningData, start: Any, end: Any) -> MiningData:
             for name, value in data.industry_by_scheme.items()
         },
         cache_manifest_path=data.cache_manifest_path,
+        auxiliary_inputs={name: _slice_frame(value, start, end) for name, value in data.auxiliary_inputs.items()},
+        input_contract=deepcopy(data.input_contract),
     )
 
 
@@ -820,25 +833,29 @@ def _load_cached_data(manifest_path: str | Path) -> MiningData:
     manifest = cache.manifest
     pit_frame = cache.load("pit") if manifest.get("pit") else None
     loaded = MiningData(
-        inputs={name: cache.load(name) for name in manifest.get("inputs", {})},
+        inputs={name: cache.load(name, group="inputs") for name in manifest.get("inputs", {})},
         price=cache.load("price"),
         execution_price=cache.load("execution_price"),
         trade_status=cache.load("trade_status") if manifest.get("trade_status") else None,
         pit=_pit_from_frame(pit_frame),
         universe=cache.universe,
         industry_by_scheme={
-            name: cache.load(name)
+            name: cache.load(name, group="industry_by_scheme")
             for name in manifest.get("industry_by_scheme", {})
         },
         cache_manifest_path=str(cache.manifest_path),
+        auxiliary_inputs={name: cache.load(name, group="auxiliary_inputs") for name in manifest.get("auxiliary_inputs", {})},
+        input_contract=deepcopy(manifest.get("manifest", {}).get("metadata", {}).get("input_contract", {})),
     )
-    for name, timing in cache.manifest.get('manifest', {}).get('metadata', {}).get('availability', {}).items():
+    # Existing custom builders may still supply availability via metadata.
+    for name, timing in manifest.get("manifest", {}).get("metadata", {}).get("availability", {}).items():
         if name in loaded.inputs:
-            loaded.inputs[name].attrs['availability_upper'] = timing
+            loaded.inputs[name].attrs.setdefault("availability_upper", deepcopy(timing))
     resident = sum(
         _frame_bytes(value)
         for value in [
             *loaded.inputs.values(),
+            *loaded.auxiliary_inputs.values(),
             loaded.price,
             loaded.execution_price,
             loaded.trade_status,
@@ -853,6 +870,39 @@ def _load_cached_data(manifest_path: str | Path) -> MiningData:
         _elapsed(started),
     )
     return loaded
+
+
+def _input_contract(spec, params):
+    factor = spec.factor_spec
+    fields = ("inputs", "table_name", "query_filters", "index_code", "industry_inputs",
+              "industry_scheme", "neutralize", "use_industry", "use_mktcap", "mask_inputs_by_pit", "backtest_metric")
+    # Normalize adapters' small declarative values, excluding formula parameters.
+    contract = json.loads(json.dumps({name: getattr(factor, name, None) for name in fields},
+                                    sort_keys=True, default=str))
+    kwargs = getattr(factor, "compute_kwargs", {}) or {}
+    contract["targets"] = params.get("target_codes") or kwargs.get("target_codes") or kwargs.get("stock_code")
+    contract["targets"] = json.loads(json.dumps(contract["targets"], default=str))
+    contract["warmup_days"] = _warmup_days(spec, params)
+    return contract
+
+
+def _validate_input_coverage(spec, params, data):
+    if not data.input_contract:
+        return
+    needed, prepared = _input_contract(spec, params), dict(data.input_contract)
+    maximum, required = prepared.pop("warmup_days"), needed.pop("warmup_days")
+    if needed != prepared or required > maximum:
+        raise ValueError("candidate data requirements exceed shared input coverage; create a task with sufficient input coverage")
+
+
+def _candidate_data(data):
+    """A formula or custom hook may mutate its own frames, never another trial's."""
+    copy = lambda value: value.copy(deep=True) if value is not None else None
+    return replace(data, inputs={k: copy(v) for k, v in data.inputs.items()},
+        price=copy(data.price), execution_price=copy(data.execution_price), trade_status=copy(data.trade_status),
+        industry_by_scheme={k: copy(v) for k, v in data.industry_by_scheme.items()},
+        auxiliary_inputs={k: copy(v) for k, v in data.auxiliary_inputs.items()},
+        pit=deepcopy(data.pit), universe=list(data.universe), input_contract=deepcopy(data.input_contract))
 
 
 def _fetch_data(
@@ -934,26 +984,18 @@ def _fetch_data(
         build_started = time.perf_counter()
         input_specs = dict(getattr(factor, "inputs", {}) or {})
         _LOGGER.info("开始准备缓存数据：因子输入字段=%d个", len(input_specs))
-        raw = {}
-        for position, (name, metric) in enumerate(input_specs.items(), 1):
-            _LOGGER.info(
-                "开始读取因子输入：输入名=%s，字段=%s，进度=%d/%d",
-                name,
-                metric,
-                position,
-                len(input_specs),
-            )
-            raw[name] = _fetch_daily_wide(
-                metric,
-                universe,
-                fetch_start,
-                end,
-                getattr(factor, "table_name", "market_daily_post_adjusted"),
-             filters=getattr(factor, "query_filters", {}))
+        execution_metric = getattr(factor, "backtest_metric", "close")
+        needs_mktcap = getattr(factor, "neutralize", None) is not False and getattr(factor, "use_mktcap", False)
+        metrics = list(dict.fromkeys([*input_specs.values(), execution_metric, "close",
+                                      *(["circulating_market_value"] if needs_mktcap else [])]))
+        fetched = _fetch_daily_wides(metrics, universe, fetch_start, end,
+            getattr(factor, "table_name", "market_daily_post_adjusted"), filters=getattr(factor, "query_filters", {}))
+        raw = {name: fetched[metric].copy(deep=True) for name, metric in input_specs.items()}
         raw = _align_daily_wides(raw)
         inputs = {name: _mask_pit(value, pit) if getattr(factor, "mask_inputs_by_pit", False) else value for name, value in raw.items()}
-        execution = _fetch_daily_wide(getattr(factor, "backtest_metric", "close"), universe, fetch_start, end, getattr(factor, "table_name", "market_daily_post_adjusted"), filters=getattr(factor, "query_filters", {}))
-        price = _fetch_daily_wide("close", universe, fetch_start, end, getattr(factor, "table_name", "market_daily_post_adjusted"), filters=getattr(factor, "query_filters", {}))
+        execution = fetched[execution_metric].copy(deep=True)
+        price = fetched["close"].copy(deep=True)
+        auxiliary = {"mktcap": fetched["circulating_market_value"].copy(deep=True)} if needs_mktcap else {}
         reference = next(iter(inputs.values()), price).index
         industry = {}
         schemes = dict(getattr(factor, "industry_inputs", {}) or {})
@@ -962,14 +1004,19 @@ def _fetch_data(
             and getattr(factor, "use_industry", False)
         ):
             schemes.setdefault("__neutralize_industry", getattr(factor, "industry_scheme", {}))
+        industry_panels = {}
         for name, scheme in schemes.items():
-            value = _fetch_industry_wide(scheme, universe, days, reference)
+            key = json.dumps(scheme, sort_keys=True)
+            if key not in industry_panels:
+                industry_panels[key] = _fetch_industry_wide(scheme, universe, days, reference)
+            value = industry_panels[key].copy(deep=True)
             if name == "__neutralize_industry":
                 industry["neutralize"] = value
             else:
                 inputs[name] = value
         payload = {
             "inputs": inputs,
+            "auxiliary_inputs": auxiliary,
             "price": price,
             "execution_price": execution,
             "trade_status": _fetch_trade_status(universe, days),
@@ -977,7 +1024,7 @@ def _fetch_data(
             "pit": pit,
             "universe": universe,
             "metadata": {"span": [fetch_start, end], "factor": getattr(factor, "name", "factor"),
-                         "availability": {name: value.attrs.get("availability_upper", {}) for name, value in inputs.items()}},
+                         "input_contract": _input_contract(spec, params)},
         }
         _LOGGER.info(
             "缓存数据准备完成：因子输入=%d个，行业数据=%d个，耗时=%s",
@@ -991,7 +1038,8 @@ def _fetch_data(
     if not bool(cache_config.get("data_enabled", True)):
         _LOGGER.info("缓存已关闭，将直接从数据源查询")
         payload = builder()
-        loaded = MiningData(**{name: payload[name] for name in ("inputs", "price", "execution_price", "trade_status", "pit", "universe", "industry_by_scheme")})
+        loaded = MiningData(**{name: payload[name] for name in ("inputs", "price", "execution_price", "trade_status", "pit", "universe", "industry_by_scheme", "auxiliary_inputs")},
+                            input_contract=payload["metadata"]["input_contract"])
         _LOGGER.info("因子数据准备完成：来源=直接查询，耗时=%s", _elapsed(started))
         return loaded
     from betalens.factor.mining_cache import CacheRequest, MiningCache
@@ -1097,7 +1145,9 @@ def _preprocess(value: pd.DataFrame, factor: Any, signal_dates: Sequence[Any], d
             industry_panel = _wide_to_long(cached, "__industry", signal_dates).set_index(["input_ts", "code"])["__industry"]
     mktcap_panel = None
     if preprocessing["neutralize"] and use_mktcap:
-        market_cap = _fetch_daily_wide("circulating_market_value", data.universe, str(value.input_ts.min().date()), str(value.input_ts.max().date()), getattr(factor, "table_name", "market_daily_post_adjusted"), filters=getattr(factor, "query_filters", {}))
+        if "mktcap" not in data.auxiliary_inputs:
+            raise ValueError("market-cap neutralization requires the prepared mktcap panel")
+        market_cap = data.auxiliary_inputs["mktcap"]
         if not market_cap.empty:
             mktcap_panel = _wide_to_long(np.log(market_cap.replace(0, np.nan)), "__mktcap", signal_dates).set_index(["input_ts", "code"])["__mktcap"]
     groups = []
@@ -1440,6 +1490,8 @@ def _evaluate_candidate(module: str, factor_id: str, params: Mapping[str, Any], 
     candidate_started = time.perf_counter()
     params = dict(params)
     spec = _import_spec(module, params, evaluation.get("_preprocessing"))
+    _validate_input_coverage(spec, params, data)
+    data = _candidate_data(data)
     mode = str(spec.execution_mode).lower()
     if mode not in {"precomputed", "rolling_fit"}:
         raise ValueError(f"unsupported execution_mode={mode}")
@@ -1769,6 +1821,45 @@ def _safe_evaluate(module: str, factor_id: str, params: Mapping[str, Any], stage
 _WORKER_DATA: MiningData | None = None
 
 
+@contextmanager
+def _mining_query_budget(performance):
+    from betalens.datafeed.config import load_subscription_config
+    from betalens.datafeed.readers import ClickHouseReader
+    from betalens.datafeed.contracts import DatafeedError
+    from betalens.datafeed.budget import query_budget
+
+    try:
+        config = load_subscription_config()
+    except ValueError:
+        # Offline adapters/tests need no connection. Real queries still validate
+        # their configuration normally, rather than hiding a configuration error.
+        _LOGGER.debug("数据库并发预检未执行：没有有效订阅配置")
+        yield
+        return
+    if config["backend"] != "clickhouse":
+        yield
+        return
+    requested = (performance.get("runtime") or {}).get("db_max_concurrency", 4)
+    limits = []
+    reader = ClickHouseReader(config)
+    try:
+        for table, names in (("system.settings", ("max_concurrent_queries_for_user", "max_concurrent_queries_for_all_users")),
+                             ("system.server_settings", ("max_concurrent_queries",))):
+            try:
+                rows = reader.execute(f"SELECT name,value FROM {table} WHERE name IN ({{a:String}},{{b:String}})",
+                                      {"a": names[0], "b": names[-1]})
+                limits.extend(int(row["value"]) for row in rows if str(row["value"]).isdigit() and int(row["value"]) > 0)
+            except DatafeedError as exc:
+                _LOGGER.warning("CH 并发预检不完整：query_id=%s category=%s", exc.query_id, exc.category)
+    finally:
+        reader.close()
+    slots = min(requested, max(1, min(limits) - 2)) if limits else requested
+    _LOGGER.info("CH 数据库并发预算：请求=%d，实际=%d，已知限额=%s；计算 worker 数单独控制", requested, slots, limits)
+    context = mp.get_context("spawn" if sys.platform == "win32" else None)
+    with query_budget(context.BoundedSemaphore(slots)):
+        yield
+
+
 def _initialize_worker(
     data: MiningData | None,
     cache_manifest_path: str | None,
@@ -1776,8 +1867,11 @@ def _initialize_worker(
     log_level: int,
     task_logs: bool,
     heartbeat_seconds: float,
+    query_gate=None,
 ) -> None:
     global _WORKER_DATA
+    from betalens.datafeed.budget import install_query_gate
+    install_query_gate(query_gate)
     _configure_worker_logging(log_queue, log_level, task_logs, heartbeat_seconds)
     _LOGGER.info("工作进程开始初始化：PID=%d，使用共享缓存=%s", os.getpid(), _yes_no(cache_manifest_path))
     _WORKER_DATA = _load_cached_data(cache_manifest_path) if cache_manifest_path else data
@@ -2056,6 +2150,7 @@ def _evaluate_stage(
         )
 
     if use_processes:
+        from betalens.datafeed.budget import current_query_gate
         cache_manifest_path = data.cache_manifest_path
         initializer_data = None if cache_manifest_path else data
         context = mp.get_context("spawn" if sys.platform == "win32" else None)
@@ -2076,6 +2171,7 @@ def _evaluate_stage(
                         _LOGGER.level,
                         _TASK_LOGS,
                         _HEARTBEAT_SECONDS,
+                        current_query_gate(),
                     ),
                 ) as executor:
                     futures = {}
@@ -2541,7 +2637,8 @@ def _run_factor(
         )
     span = factor_evaluation["span"]
     data = _fetch_data(imported_spec, (str(span[0]), str(span[1])), performance, sample, task.cache_dir)
-    cache_signature = _cache_signature(imported_spec, str(span[0]), str(span[1]), performance, data.universe, data.pit)
+    fetch_start = (pd.Timestamp(span[0]) - pd.Timedelta(days=_warmup_days(imported_spec, sample))).strftime("%Y-%m-%d")
+    cache_signature = _cache_signature(imported_spec, fetch_start, str(span[1]), performance, data.universe, data.pit)
     task.write_metadata(cache_signature=cache_signature, cache_manifest=data.cache_manifest_path)
 
     search = parameters_config.get("search") or {}
@@ -2837,6 +2934,9 @@ def _validate_performance_config(performance: Mapping[str, Any]) -> None:
         raise ValueError("runtime.backend must be process or serial")
     if int(runtime.get("workers", 1)) < 1 or int(runtime.get("chunk_size", 1)) < 1:
         raise ValueError("runtime.workers and runtime.chunk_size must be positive")
+    db_slots = runtime.get("db_max_concurrency", 4)
+    if isinstance(db_slots, bool) or not isinstance(db_slots, int) or db_slots < 1:
+        raise ValueError("runtime.db_max_concurrency must be a positive integer")
     if not 0 < float(runtime.get("max_memory_ratio", 0.5)) <= 1:
         raise ValueError("runtime.max_memory_ratio must be in (0, 1]")
     if not isinstance(cache.get("data_enabled", True), bool):
@@ -2970,11 +3070,12 @@ def run_mining(parameter_config_path: str | Path, performance_config_path: str |
                 "开始参数挖掘：启动编号=%s，运行编号=%s，因子=%s，任务目录=%s",
                 launch_id, task.run_id, factor_id, task.run_dir,
             )
-            result = _run_factor(
-                task, str(factor_id), factor_config, resolved_parameters_config,
-                performance, evaluation, windows,
-                **({"capture_selected": True} if capture_selected else {}),
-            )
+            with _mining_query_budget(performance):
+                result = _run_factor(
+                    task, str(factor_id), factor_config, resolved_parameters_config,
+                    performance, evaluation, windows,
+                    **({"capture_selected": True} if capture_selected else {}),
+                )
             task.finish(result, status="complete", windows={"lengths": lengths, "steps": steps, "count": len(windows)})
             factor_runs.append(result)
             _LOGGER.info("审计结果已生成：%s", task.workbook_path)

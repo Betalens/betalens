@@ -9,6 +9,9 @@ import shutil
 import time
 import uuid
 from dataclasses import dataclass
+from copy import deepcopy
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -17,6 +20,43 @@ import pandas as pd
 
 
 _LOGGER = logging.getLogger("betalens.factor.mining")
+
+
+def _encode_metadata(value):
+    """Lossless JSON metadata; never pickle producer-controlled frame attrs."""
+    if value is pd.NaT or value is pd.NA:
+        return {"kind": "NaT" if value is pd.NaT else "NA", "value": None}
+    if value is None or type(value) in (str, bool, int, float):
+        return {"kind": "scalar", "value": value}
+    if isinstance(value, pd.Timestamp):
+        return {"kind": "timestamp", "value": value.isoformat()}
+    if isinstance(value, (datetime, date, Decimal)):
+        return {"kind": type(value).__name__, "value": str(value)}
+    if isinstance(value, np.generic):
+        return {"kind": "numpy", "dtype": str(value.dtype), "value": _encode_metadata(value.item())}
+    if isinstance(value, dict):
+        return {"kind": "dict", "value": [[_encode_metadata(k), _encode_metadata(v)] for k, v in value.items()]}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return {"kind": type(value).__name__, "value": [_encode_metadata(v) for v in value]}
+    raise TypeError(f"unsupported mining metadata type: {type(value).__name__}")
+
+
+def _decode_metadata(value):
+    kind, payload = value["kind"], value["value"]
+    if kind in {"NaT", "NA"}:
+        return pd.NaT if kind == "NaT" else pd.NA
+    if kind == "scalar":
+        return payload
+    if kind == "dict":
+        return {_decode_metadata(k): _decode_metadata(v) for k, v in payload}
+    if kind in {"list", "tuple", "set", "frozenset"}:
+        constructor = {"list": list, "tuple": tuple, "set": set, "frozenset": frozenset}[kind]
+        return constructor(_decode_metadata(v) for v in payload)
+    if kind == "numpy":
+        return np.array(_decode_metadata(payload), dtype=value["dtype"])[()]
+    constructor = {"timestamp": pd.Timestamp, "datetime": datetime.fromisoformat,
+                   "date": date.fromisoformat, "Decimal": Decimal}[kind]
+    return constructor(payload)
 
 
 def _json_write(path: Path, payload: Mapping[str, Any]) -> None:
@@ -111,6 +151,9 @@ def _write_frame(root: Path, name: str, frame: pd.DataFrame, *, dtype: str | Non
     _fsync_file(values_path)
     return {
         "name": name,
+        "attrs": _encode_metadata(frame.attrs),
+        "index_name": _encode_metadata(frame.index.name),
+        "columns_name": _encode_metadata(frame.columns.name),
         "path": target.name,
         "dates_path": str(dates_path.relative_to(root)),
         "columns_path": str(columns_path.relative_to(root)),
@@ -152,6 +195,7 @@ def publish(
     pit: Mapping[Any, set[str]] | None,
     universe: list[str],
     metadata: Mapping[str, Any],
+    auxiliary_inputs: Mapping[str, pd.DataFrame] | None = None,
 ) -> Path:
     cache_dir = Path(cache_dir).resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +208,8 @@ def publish(
         staging.mkdir(parents=True, exist_ok=False)
         datasets = {
             "inputs": {name: _write_frame(staging, f"input:{name}", frame) for name, frame in inputs.items()},
+            "auxiliary_inputs": {name: _write_frame(staging, f"auxiliary:{name}", value)
+                                 for name, value in (auxiliary_inputs or {}).items()},
             "price": _write_frame(staging, "price", price),
             "execution_price": _write_frame(staging, "execution_price", execution_price),
             "trade_status": _write_frame(staging, "trade_status", trade_status, dtype="int8"),
@@ -178,7 +224,7 @@ def publish(
         os.replace(staging, final)
         temporary = cache_dir / f".input_manifest.{uuid.uuid4().hex}.tmp"
         _json_write(temporary, {
-            "schema_version": 5,
+            "schema_version": 6,
             "cache_signature": signature,
             "created_at": time.time(),
             "universe": universe,
@@ -194,6 +240,7 @@ def publish(
 
 def _iter_descriptors(datasets: Mapping[str, Any]):
     yield from datasets.get("inputs", {}).values()
+    yield from datasets.get("auxiliary_inputs", {}).values()
     yield from datasets.get("industry_by_scheme", {}).values()
     for name in ("price", "execution_price", "trade_status", "pit"):
         descriptor = datasets.get(name)
@@ -244,14 +291,15 @@ def _load_descriptor(root: Path, descriptor: Mapping[str, Any] | None) -> dict[s
 def open_manifest(path: str | Path) -> dict[str, Any]:
     path = Path(path).resolve()
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if int(payload.get("schema_version", -1)) != 5:
-        raise RuntimeError(f"unsupported mining cache schema: {payload.get('schema_version')}")
+    if int(payload.get("schema_version", -1)) != 6:
+        raise RuntimeError(f"unsupported mining cache schema: {payload.get('schema_version')}; create a new task cache")
     root = path.parent / "datasets"
     datasets = payload["datasets"]
     return {
         "manifest": payload,
         "universe": list(payload.get("universe") or []),
         "inputs": {name: _load_descriptor(root, item) for name, item in datasets["inputs"].items()},
+        "auxiliary_inputs": {name: _load_descriptor(root, item) for name, item in datasets.get("auxiliary_inputs", {}).items()},
         "price": _load_descriptor(root, datasets["price"]),
         "execution_price": _load_descriptor(root, datasets["execution_price"]),
         "trade_status": _load_descriptor(root, datasets["trade_status"]),
@@ -283,19 +331,23 @@ def frame(descriptor: Mapping[str, Any], start: Any = None, end: Any = None, col
         valid = codes >= 0
         decoded[valid] = categories[codes[valid]]
         values = decoded
-    return pd.DataFrame(
+    result = pd.DataFrame(
         values,
         index=pd.DatetimeIndex(dates[lo:hi]),
         columns=selected_columns,
         copy=False,
     )
+    result.index.name = _decode_metadata(descriptor["index_name"])
+    result.columns.name = _decode_metadata(descriptor["columns_name"])
+    result.attrs = deepcopy(_decode_metadata(descriptor["attrs"]))
+    return result
 
 
 def estimated_resident_bytes(path: str | Path) -> int:
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     total = 0
     datasets = payload.get("datasets", {})
-    groups = [datasets.get("inputs", {}), datasets.get("industry_by_scheme", {})]
+    groups = [datasets.get("inputs", {}), datasets.get("industry_by_scheme", {}), datasets.get("auxiliary_inputs", {})]
     descriptors = [
         datasets.get("price"), datasets.get("execution_price"),
         datasets.get("trade_status"), datasets.get("pit"),
@@ -343,6 +395,8 @@ class MiningCache:
         )
         if manifest.exists():
             payload = json.loads(manifest.read_text(encoding="utf-8"))
+            if payload.get("schema_version") != 6:
+                raise RuntimeError("unsupported mining cache schema; create a new task cache")
             if payload.get("cache_signature") != request.signature:
                 raise RuntimeError("task input cache signature mismatch")
             return cls(manifest)
@@ -370,15 +424,20 @@ class MiningCache:
     def universe(self) -> list[str]:
         return list(self.manifest.get("universe") or [])
 
-    def load(self, name: str, start=None, end=None, columns=None) -> pd.DataFrame:
+    def load(self, name: str, start=None, end=None, columns=None, *, group=None) -> pd.DataFrame:
         groups = {
             **self.manifest.get("inputs", {}),
             **self.manifest.get("industry_by_scheme", {}),
+            **self.manifest.get("auxiliary_inputs", {}),
             "price": self.manifest.get("price"),
             "execution_price": self.manifest.get("execution_price"),
             "trade_status": self.manifest.get("trade_status"),
             "pit": self.manifest.get("pit"),
         }
+        if group is not None:
+            if group not in {"inputs", "auxiliary_inputs", "industry_by_scheme"}:
+                raise ValueError(f"unknown mining cache group: {group}")
+            groups = self.manifest.get(group, {})
         descriptor = groups.get(name)
         if descriptor is None:
             raise KeyError(f"unknown mining cache dataset: {name}")

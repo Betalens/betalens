@@ -304,3 +304,24 @@ SQL 每批最多 512 个不同输入对，仍由共用逻辑核验同时间冲�
 逐日查询使用可信发布的全市场事件集，不从最近行情或“无记录”推定正常。
 北交所新旧代码只按来源映射关联，保留原始记录，不以上市日期推测代码切换日期。
 无法确认的历史命名空间保留未知；全市场股票池不自动纳入此类标识。
+
+ClickHouse 行情查询优化
+----------------------
+
+两张 ``market_daily_*`` 表的实际引擎为 ``ReplacingMergeTree``、排序键为
+``(asset_type, security_code, trade_date)`` 时，订阅层把这些键上的条件放入
+显式 ``PREWHERE``，保留 ``FINAL``。其他条件继续在原有位置处理。
+无法读取结构或结构不匹配时使用原查询路径。元数据在单个订阅内缓存。
+
+有明确证券及起止日期的小请求，按去重证券数 × 自然日数 × 投影列数估算，
+不超过 250,000 时可跨年合并为一个请求；其余沿用自然年分块。
+此规则适用于日行情及回测取行情接口。PostgreSQL 的分块策略不变。
+查询不假设 ``event_date = trade_date``，不自动添加由此推导的分区条件。
+
+每条 HTTP 查询携带独立 ``query_id``。``DatafeedError`` 的可选属性
+``backend/query_id/http_status/server_code/category`` 提供脱敏诊断，
+``category`` 区分 quota、timeout、connection、server、parse 和 queue_timeout。
+不在异常中返回原始响应、查询参数或凭据，也不自动重试配额错误。
+内部 ``last_query`` 分别记录名额等待、HTTP 接收和 JSON 解析耗时。
+HTTP Summary 不是最终服务端统计；性能核验应按 query_id 读取
+``system.query_log`` 的最终 QueryFinish。其耗时包含格式化及输出，不等于算子 CPU 时间。

@@ -5,7 +5,7 @@ import pandas as pd
 
 from .contracts import available, local_time, timestamp, VersionConflictError
 from .query import _codes, _query_fields
-from .readers import get_reader, require_columns
+from .readers import get_reader, require_columns, MARKET_TABLES
 
 
 def year_ranges(start_date, end_date):
@@ -19,13 +19,29 @@ def year_ranges(start_date, end_date):
         begin = begin.date() if hasattr(begin, 'date') else begin
 
 
+def market_windows(reader, table, codes, start_date, end_date, columns):
+    """Combine bounded small CH requests without assuming event/trade dates match."""
+    windows = list(year_ranges(start_date, end_date))
+    if (len(windows) > 1 and reader.backend == "clickhouse" and table in MARKET_TABLES
+            and codes is not None):
+        days = (windows[-1][1] - windows[0][0]).days + 1
+        if len(set(codes)) * days * len(set(columns)) <= 250_000:
+            return [(windows[0][0], windows[-1][1])]
+    return windows
+
+
 def query_daily_market(source, table_name, codes=None, start_date=None, end_date=None,
                        metrics=("close",), *, as_of=None, filters=None):
     reader = get_reader(source)
+    metrics = [metrics] if isinstance(metrics, str) else list(dict.fromkeys(metrics))
+    if not metrics:
+        raise ValueError('metrics 至少需要一个物理价格字段')
+    codes = _codes(codes)
     if start_date is not None and end_date is not None:
-        windows = list(year_ranges(start_date, end_date))
+        projected = ["security_code", "event_date", "available_at", "availability_basis",
+                     "data_quality_status", "trade_date", "asset_type", *metrics]
+        windows = market_windows(reader, table_name, codes, start_date, end_date, projected)
         if len(windows) > 1:
-            metrics = [metrics] if isinstance(metrics, str) else list(metrics)
             # PG keeps one REPEATABLE READ snapshot across bounded requests.
             # Each request stays below normal SQL/HTTP time and memory limits.
             with reader.snapshot():
@@ -33,10 +49,6 @@ def query_daily_market(source, table_name, codes=None, start_date=None, end_date
                                              as_of=as_of, filters=filters) for lo, hi in windows]
             return pd.concat(frames, ignore_index=True).sort_values(['trade_date', 'code', 'metric']).reset_index(drop=True)
     policy = getattr(source, "pit_policy", "research")
-    metrics = [metrics] if isinstance(metrics, str) else list(dict.fromkeys(metrics))
-    if not metrics:
-        raise ValueError('metrics 至少需要一个物理价格字段')
-    codes = _codes(codes)
     fields, predicates = {}, []
     with reader.snapshot():
         require_columns(reader, table_name, {"trade_date": "date", "asset_type": "text"})

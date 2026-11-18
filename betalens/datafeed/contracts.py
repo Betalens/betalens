@@ -15,6 +15,15 @@ import pandas as pd
 class DatafeedError(RuntimeError):
     """A subscription cannot satisfy its declared contract."""
 
+    def __init__(self, *args, backend=None, query_id=None, http_status=None,
+                 server_code=None, category=None):
+        super().__init__(*args)
+        self.backend = backend
+        self.query_id = query_id
+        self.http_status = http_status
+        self.server_code = server_code
+        self.category = category
+
 
 class SchemaError(DatafeedError):
     """A required relation, column or logical type is missing."""
