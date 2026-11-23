@@ -6,7 +6,7 @@ for zero-row snapshots, so a deletion cannot reveal a partial older snapshot.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import pandas as pd
 
@@ -28,14 +28,21 @@ BUSINESS_COLUMNS = {
 }
 
 
-def _normal(row, types):
+def _normal(row, types, temporal=None):
     result = dict(row)
     for key, kind in types.items():
         value = result.get(key)
         if value is None:
             continue
         if kind == "timestamp":
-            result[key] = timestamp(value, stored=True).isoformat(timespec="microseconds")
+            if temporal is None:
+                result[key] = timestamp(value, stored=True).isoformat(timespec="microseconds")
+            else:
+                if value not in temporal:
+                    if len(temporal) >= 8192:
+                        temporal.clear()
+                    temporal[value] = timestamp(value, stored=True).isoformat(timespec="microseconds")
+                result[key] = temporal[value]
         elif kind == "date":
             result[key] = str(value)[:10]
         elif kind == "integer":
@@ -47,8 +54,9 @@ def _documents(reader, table, filters=()):
     require_columns(reader, table, {"payload": "text"})
     types = reader.columns(table)
     result = []
+    temporal = {}
     for raw in reader.rows(table, filters=filters):
-        row = _normal(raw, types)
+        row = _normal(raw, types, temporal)
         payload = document(row["payload"])
         for field in types:
             if field != "payload" and row[field] != payload.get(field):
@@ -103,16 +111,22 @@ def load_reference(reader, module, *, codes=None, exchange=None, start=None, end
     if not revision_ids:
         return []
     raw_rows = reader.rows(table, filters=[("revision_id", "IN", sorted(revision_ids))])
-    normalized = [_normal(r, reader.columns(table)) for r in raw_rows]
+    types, temporal = reader.columns(table), {}
+    normalized = [_normal(r, types, temporal) for r in raw_rows]
     grouped = defaultdict(list)
+    revision_counts = Counter()
+    scopes_by_revision = defaultdict(list)
+    for scope in scopes:
+        scopes_by_revision[scope['revision_id']].append(scope)
     for row in normalized:
         grouped[(row["revision_id"], row["scope_id"])].append(row)
+        revision_counts[row['revision_id']] += 1
     heads = {}
     for revision in revisions:
         rid = revision["revision_id"]
         if rid not in revision_ids:
             continue
-        group = sorted((s for s in scopes if s["revision_id"] == rid), key=lambda s: s["scope_id"])
+        group = sorted(scopes_by_revision[rid], key=lambda s: s["scope_id"])
         manifest = {k: v for k, v in revision.items() if k != "manifest_hash"}
         event = published[rid]
         if (event.get("manifest_hash") != revision["manifest_hash"]
@@ -129,7 +143,7 @@ def load_reference(reader, module, *, codes=None, exchange=None, start=None, end
                     or digest(sorted(r["record_id"] for r in records)) != scope["key_hash"]
                     or digest(scope["selector"]) != scope["selector_hash"]):
                 raise VersionConflictError("可信范围内容核验失败: " + scope["scope_id"])
-        if total != revision["row_count"] or total != sum(r["revision_id"] == rid for r in normalized):
+        if total != revision["row_count"] or total != revision_counts[rid]:
             raise VersionConflictError("可信修订记录数不匹配: " + rid)
         heads[rid] = revision
     if revision_ids - heads.keys():

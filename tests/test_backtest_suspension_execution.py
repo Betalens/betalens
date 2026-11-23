@@ -55,6 +55,21 @@ def test_status_gap_on_non_rebalance_day_aborts(execute):
         execute(panel,weights,unknown=['2024-01-03'])
 
 
+def test_unknown_status_after_exit_does_not_block_flat_account(execute):
+    panel=bars({'A':[100,90,np.nan,np.nan]})
+    weights=pd.DataFrame({'A':[1.,0.]},index=pd.to_datetime(['2024-01-02','2024-01-03']))
+    bt=execute(panel,weights,unknown=['2024-01-04','2024-01-05'])
+    assert bt.position.A.iloc[-1] == 0
+    assert bt.market_data_gaps.reason.tolist() == ['unknown_day_missing_quote'] * 2
+
+
+def test_unknown_status_without_quote_blocks_held_security(execute):
+    panel=bars({'A':[100,np.nan,90]})
+    weights=pd.DataFrame({'A':[1.]},index=pd.to_datetime(['2024-01-02']))
+    with pytest.raises(BacktestDataError,match=r'缺少有效行情.*A.*2024-01-03'):
+        execute(panel,weights,unknown=['2024-01-03'])
+
+
 def test_delisting_exit_is_final_normal_close_and_prevents_reentry(execute,tmp_path):
     panel=bars({'A':[100,90,80,np.nan,70]})
     weights=pd.DataFrame({'A':[1.,1.,1.]},index=pd.to_datetime(['2024-01-02','2024-01-04','2024-01-08']))

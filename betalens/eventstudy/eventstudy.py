@@ -57,6 +57,8 @@ def _standard_trade_window(
     window_after: int,
     market_close_hour: int,
     exchange: str,
+    *,
+    query_calendar=None,
 ) -> pd.DatetimeIndex:
     """Load standard trade days covering every event window that fits."""
     if window_before < 0 or window_after < 0:
@@ -69,7 +71,8 @@ def _standard_trade_window(
     for _ in range(6):
         begin = first_event - pd.Timedelta(days=padding)
         end = last_event + pd.Timedelta(days=padding)
-        raw_days = get_absolute_trade_days(begin, end, "D", exchange=exchange)
+        raw_days = (get_absolute_trade_days(begin, end, "D", exchange=exchange) if query_calendar is None
+                    else query_calendar(begin, end, exchange=exchange))
         trade_days = pd.DatetimeIndex(pd.to_datetime(raw_days)).normalize().sort_values().unique()
         if trade_days.empty:
             padding *= 2
@@ -106,7 +109,9 @@ def _prices_on_trade_days(
     normalized.index = pd.DatetimeIndex(
         [_normalize_date(value) for value in pd.to_datetime(normalized.index)]
     )
-    normalized = normalized.groupby(level=0).last().sort_index().astype(float)
+    if normalized.index.has_duplicates or normalized.index.hasnans:
+        raise ValueError('事件研究行情含重复或无效的交易日')
+    normalized = normalized.sort_index().astype(float)
     return normalized.reindex(trade_days)
 
 
@@ -245,15 +250,22 @@ class EventStudy:
         self.datafeed = datafeed  # [betalens API] datafeed 实例
 
     def _daily_prices(self, code, start, end, metric):
+        from collections.abc import Mapping
+
         if hasattr(self.datafeed, 'query_daily_market'):
             data = self.datafeed.query_daily_market(codes=[code], start_date=start, end_date=end, metrics=[metric])
-            if data.empty:
-                return pd.Series(dtype=float)
-            return data.set_index('trade_date')['value'].sort_index().astype(float)
-        # Compatibility for external in-memory feeds whose datetime is an observation day.
-        data = self.datafeed.query_time_range(codes=[code], start_date=start, end_date=end, metric=metric)
+            if isinstance(data, Mapping):
+                panel = data[metric]
+                return panel[code] if code in panel else pd.Series(dtype=float)
+        else:
+            # External in-memory feeds may use datetime for the observation day.
+            data = self.datafeed.query_time_range(codes=[code], start_date=start, end_date=end, metric=metric)
         if data.empty:
             return pd.Series(dtype=float)
+        if 'code' in data:
+            data = data.loc[data['code'].eq(code)]
+        if 'metric' in data:
+            data = data.loc[data['metric'].eq(metric)]
         key = 'trade_date' if 'trade_date' in data else 'datetime'
         return data.set_index(key)['value'].sort_index().astype(float)
 
@@ -437,7 +449,8 @@ class EventStudy:
         )
         calculation_after = max(window_after, holding_start_offset + holding_horizon)
         trade_days = _standard_trade_window(
-            event_dates, window_before, calculation_after, market_close_hour, exchange
+            event_dates, window_before, calculation_after, market_close_hour, exchange,
+            query_calendar=getattr(self.datafeed, 'query_backtest_calendar', None),
         )
         if trade_days.empty:
             return {

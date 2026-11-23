@@ -76,7 +76,7 @@ def get_tradable_pool(date_list, include_abnormal=False):
     try:
         dates = [pd.Timestamp(d).strftime('%Y-%m-%d') for d in date_list]
         matrix = data.query_trade_status_matrix(None, dates, granularity='day')
-        if matrix.isna().any().any():
+        if int(matrix.isna().to_numpy().sum()) > matrix.attrs.get('quote_gap_count', 0):
             raise ValueError('停牌覆盖缺口，无法生成股票池')
         request = matrix.rename_axis(index='datetime', columns='code').stack(dropna=False).rename('value').reset_index()
 

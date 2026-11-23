@@ -363,3 +363,19 @@ def test_dashboard_uses_drift_and_preserves_first_fee_loss(simulate):
     assert metrics["累计收益"] == pytest.approx(-.001)
     assert metrics["最大回撤"] == pytest.approx(.001)
     assert len(payload["charts"]["position"]) == 2
+
+
+def test_intraday_end_processes_signal_and_open_then_exports_same_day_snapshot(simulate):
+    panel = bars({'A': [100., 110.], 'B': [200., 220.]}, opens={'A': [100., 105.], 'B': [200., 215.]})
+    times = pd.to_datetime(['2024-01-02 09:30', '2024-01-03 09:30'])
+    weights = pd.DataFrame({'A': [1., 0.], 'B': [0., 1.]}, index=times)
+
+    bt = simulate(panel, weights, metric='open', amount=100_000, end_date=times[-1])
+
+    expected_index = pd.DatetimeIndex(['2024-01-02 15:00', '2024-01-03 09:30'], name='datetime')
+    pd.testing.assert_index_equal(bt.daily_raw_price.index, expected_index)
+    assert bt.daily_raw_price.columns.tolist() == ['A', 'B', 'cash']
+    np.testing.assert_allclose(bt.daily_raw_price.to_numpy(), [[100., 200., 1.], [105., 215., 1.]])
+    np.testing.assert_allclose(bt.daily_position_value.to_numpy(), [[100_000., 0., 0.], [0., 86_000., 19_000.]])
+    assert bt.rebalance_log['datetime'].tolist() == [times[0], times[1], times[1]]
+    assert bt.rebalance_log['price'].tolist() == [100., 105., 215.]

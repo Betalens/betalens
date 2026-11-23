@@ -423,8 +423,7 @@ def query_industry_panel(
     """
     面板行业查询：为 pre_queried_data 的每个 (input_ts, code) 取 point-in-time 行业名。
 
-    逐期调用 datafeed.query_industry，核验发布、历史可得性及完整行业范围，
-    复用现有 API，不另写 SQL。
+    按有限批次提取精确日期/股票对，核验发布、历史可得性及完整行业范围。
 
     Args:
         pre_queried_data: 含 input_ts, code 列（pre_query_characteristic_data 的输出）
@@ -440,25 +439,35 @@ def query_industry_panel(
         >>> ind_panel.xs(ts)  # 取某期 code->行业
     """
     data = Datafeed(industry_table)
+    from betalens.datafeed.industry import _query_industry_pairs, _IndustryLabelSnapshot
     pieces = []
     try:
+        snapshot = (_IndustryLabelSnapshot(data, pre_queried_data['code'].astype(str).unique().tolist(),
+                                          **(scheme or {})) if not pre_queried_data.empty else None)
+        batch, originals = [], {}
+
+        def collect():
+            res = _query_industry_pairs(data, batch, snapshot=snapshot, **(scheme or {}))
+            if not res.empty:
+                # The public panel has always evaluated labels at local midnight,
+                # while keeping the caller's original input_ts on its output axis.
+                labels = res.set_index(['query_date', 'code'])['ind_name']
+                for ts, codes in originals.items():
+                    keys = pd.MultiIndex.from_product([[pd.Timestamp(ts.strftime('%Y-%m-%d'))], codes])
+                    s = labels.reindex(keys)
+                    s.index = pd.MultiIndex.from_product([[ts], codes], names=['input_ts', 'code'])
+                    pieces.append(s)
+
         for ts, grp in pre_queried_data.groupby('input_ts'):
+            ts = pd.Timestamp(ts)
             codes = grp['code'].astype(str).unique().tolist()
-            if not codes:
-                continue
-            date_str = pd.Timestamp(ts).strftime('%Y-%m-%d')
-            res = data.query_industry(
-                codes=codes,
-                dates=date_str,
-                **(scheme or {}),
-            )
-            if res is None or res.empty:
-                continue
-            s = res.set_index('code')['ind_name']
-            s.index = pd.MultiIndex.from_product(
-                [[pd.Timestamp(ts)], s.index], names=['input_ts', 'code']
-            )
-            pieces.append(s)
+            if batch and (len(originals) >= 16 or len(batch) + len(codes) > 20_000):
+                collect()
+                batch, originals = [], {}
+            originals[ts] = codes
+            batch.extend((ts.strftime('%Y-%m-%d'), code) for code in codes)
+        if batch:
+            collect()
     finally:
         data.close()
 
@@ -471,6 +480,10 @@ def query_industry_panel(
     else:
         ind_panel = pd.concat(pieces)
         ind_panel.name = 'ind_name'
+
+    if snapshot is not None:
+        ind_panel.attrs['source_snapshot'] = {'fingerprint': snapshot.fingerprint,
+                                             'consistency': snapshot.consistency}
 
     if verbose:
         _print_industry_diagnostics(ind_panel, pre_queried_data)

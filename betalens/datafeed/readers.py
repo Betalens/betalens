@@ -179,6 +179,7 @@ class PostgresReader:
         self._columns = {}
         self._numeric_shapes = {}
         self._depth = 0
+        self.last_query = None
         self._pool = get_read_pool(config,
             min_connections=config["pool_min_connections"],
             max_connections=config["pool_max_connections"],
@@ -186,7 +187,8 @@ class PostgresReader:
         self.conn = self._pool.acquire()
         try:
             self.conn.set_session(readonly=True, autocommit=False, isolation_level="REPEATABLE READ")
-            self.cursor = self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            # Materialize each row once below, avoiding a RealDictRow followed by dict().
+            self.cursor = self.conn.cursor(cursor_factory=psycopg2.extensions.cursor)
         except Exception:
             self._pool.release(self.conn)
             raise
@@ -204,10 +206,18 @@ class PostgresReader:
     def execute(self, sql, params=None):
         if not sql.lstrip().upper().startswith("SELECT "):
             raise ValueError("订阅连接只执行 SELECT")
+        self.last_query = {'query_id': 'datafeed-' + uuid.uuid4().hex}
+        started = time.perf_counter()
         self.cursor.execute(sql, params or None)
+        self.last_query['execute_seconds'] = time.perf_counter() - started
+        started = time.perf_counter()
         rows = self.cursor.fetchall()
+        self.last_query['fetch_seconds'] = time.perf_counter() - started
+        started = time.perf_counter()
         names = [c[0] for c in self.cursor.description]
-        return [dict(row) if isinstance(row, dict) else dict(zip(names, row)) for row in rows]
+        result = [row if isinstance(row, dict) else dict(zip(names, row)) for row in rows]
+        self.last_query.update(mapping_seconds=time.perf_counter() - started, rows=len(result))
+        return result
 
     def columns(self, table):
         identifier(table)
@@ -346,7 +356,10 @@ class ClickHouseReader:
 
     def rows(self, table, columns=None, filters=(), order=(), limit=None):
         rows = self.execute(*select_sql(self, table, columns, filters, order, limit))
-        return typed_rows(self, table, rows)
+        started = time.perf_counter()
+        result = typed_rows(self, table, rows)
+        self.last_query.update(typing_seconds=time.perf_counter() - started, rows=len(result))
+        return result
 
     def close(self):
         self.session.close()
@@ -379,7 +392,9 @@ def typed_rows(reader, table, rows):
             elif kind == "date" and not isinstance(value, date):
                 row[key] = temporal(kind, value)
             elif kind == "integer":
-                row[key] = int(value)
+                if not isinstance(value, int):
+                    row[key] = int(value)
             elif kind == "numeric":
-                row[key] = Decimal(str(value))
+                if not isinstance(value, Decimal):
+                    row[key] = Decimal(str(value))
     return rows

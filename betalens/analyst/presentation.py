@@ -1188,6 +1188,7 @@ def build_generated_chart_data(
     ]
     return {
         "groupNav": group_records,
+        "groupNavPolicy": getattr(bt, 'research_group_policy', None),
         "tradePairs": trade_records,
         "annualTrade": annual_records,
     }
@@ -1267,16 +1268,26 @@ def _lookup(df: pd.DataFrame | None, dt: pd.Timestamp, code: str) -> float | Non
 
 
 def build_downloads(factor_dir: Path, name: str) -> dict[str, dict[str, Any]]:
+    dump = factor_dir / f"{name}_dump.xlsx"
+    bundle = dump.with_suffix('.zip')
+    bundle_ready = bundle.exists() and (not dump.exists()
+        or bundle.stat().st_mtime_ns >= dump.stat().st_mtime_ns)
+    dump_pending = False
+    if dump.exists() and not bundle_ready and any(factor_dir.glob(dump.stem + '.tables-*')):
+        with pd.ExcelFile(dump) as xls:
+            if 'table_manifest' in xls.sheet_names:
+                manifest = pd.read_excel(xls, sheet_name='table_manifest')
+                dump_pending = manifest['storage'].eq('parquet').any()
     candidates = {
         "config": factor_dir / "run_config.yaml",
-        "dump": factor_dir / f"{name}_dump.xlsx",
+        "dump": bundle if bundle_ready else dump,
         "report": factor_dir / f"{name}_report.xlsx",
         "html": factor_dir / f"{name}_report.html",
         "profiling": factor_dir / f"{name}_profiling.xlsx",
         "profiling_png": factor_dir / f"{name}_profiling.png",
     }
     return {
-        kind: {"path": str(path), "exists": path.exists()}
+        kind: {"path": str(path), "exists": path.exists() and not (kind == 'dump' and dump_pending)}
         for kind, path in candidates.items()
     }
 
@@ -1302,6 +1313,7 @@ def build_result_payload(
         },
         "calculationVersion": getattr(run.backtest, "calculation_version", None),
         "executionPolicy": getattr(run.backtest, "execution_policy", None),
+        "researchGroupPolicy": getattr(run.backtest, "research_group_policy", None),
         "executionBlocks": _json_records(getattr(run.backtest, "execution_blocks", None)),
         "delistEvents": _json_records(getattr(run.backtest, "delist_events", None)),
         "valuationAdjustments": _json_records(getattr(run.backtest, "valuation_adjustments", None)),

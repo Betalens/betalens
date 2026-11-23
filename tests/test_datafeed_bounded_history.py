@@ -19,5 +19,6 @@ def test_bounded_history_preserves_observations_and_as_of():
                               as_of='2024-12-31')
     pieces = [query_daily_market(reader, 'market_daily_post_adjusted', ['A'], f'{year}-01-01', f'{year}-12-31', ['close'],
                                 as_of='2024-12-31') for year in [2023, 2024, 2025]]
-    pd.testing.assert_frame_equal(full, pd.concat(pieces, ignore_index=True))
-    assert full.value.tolist() == [10, 20]
+    pd.testing.assert_frame_equal(full['close'], pd.concat([part['close'] for part in pieces if not part['close'].empty]))
+    assert full['close']['A'].tolist() == [10, 20]
+    assert len(full['close'].attrs['availability_upper']) == 2

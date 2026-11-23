@@ -42,27 +42,39 @@ def _load_benchmark_nav_from_code(
     if not code:
         return None
     tables = tuple(table_names or ('market_daily_post_adjusted',))
-    from betalens.datafeed import Datafeed
-    from betalens.datafeed.daily import daily_wide
+    from betalens.datafeed import Datafeed, DatafeedError
+
+    start = pd.Timestamp(start_date).normalize()
 
     for table_name in tables:
         db = None
         try:
             db = Datafeed(table_name)
             data = db.query_daily_market(codes=[code], start_date=None, end_date=end_date, metrics=[metric])
-        except Exception:
+            prices = data[metric]
+            if code not in prices:
+                continue
+            values = prices[code]
+            in_window = values.loc[values.index >= start]
+            if not in_window.notna().any():
+                continue
+            previous = values.index[values.index < start]
+            if len(previous):
+                try:
+                    calendar = db.query_backtest_calendar(previous[-1], start)
+                except DatafeedError:
+                    # Without a proven prior session, there is no first daily return.
+                    calendar = []
+                prior_days = pd.DatetimeIndex(calendar).normalize()
+                prior_days = prior_days[prior_days < start]
+                if len(prior_days):
+                    in_window = values.reindex(pd.DatetimeIndex([prior_days.max()]).append(in_window.index))
+            return in_window / in_window.dropna().iloc[0]
+        except DatafeedError:
             continue
         finally:
             if db is not None:
                 db.close()
-        prices = daily_wide(data, metric)
-        if code not in prices or prices[code].dropna().empty:
-            continue
-        values = prices[code].dropna()
-        start = pd.Timestamp(start_date).normalize()
-        before = values.loc[values.index < start]
-        values = pd.concat([before.tail(1), values.loc[values.index >= start]])
-        return values / values.iloc[0]
     return None
 
 
@@ -87,7 +99,7 @@ class PortfolioAnalyzer:
                  rebalance_log=None, benchmark=None, cost_price=None,
                  factor_values=None, *, daily_returns=None, daily_amount=None,
                  synthetic_settlements=None, risk_events=None, forward_returns=None,
-                 research_schedule=None, trade_cycles=None):
+                 research_schedule=None, trade_cycles=None, benchmark_trade_days=None):
         self.nav = nav_series.sort_index()
         self.returns = daily_returns.copy().sort_index() if daily_returns is not None else self.nav.pct_change(fill_method=None).dropna()
         self.daily_returns = self.returns
@@ -111,19 +123,25 @@ class PortfolioAnalyzer:
 
         self.benchmark = None
         self.bench_returns = None
-        if benchmark is not None:
+        if benchmark is not None and not benchmark.empty:
             base = benchmark.copy().sort_index()
             base.index = pd.DatetimeIndex(base.index)
             if base.index.tz is not None:
                 base.index = base.index.tz_convert('Asia/Shanghai').tz_localize(None)
             base.index = base.index.normalize()
-            base = base.groupby(level=0).last()
-            days = pd.DatetimeIndex(self.returns.index).normalize()
-            aligned = base.pct_change(fill_method=None).reindex(days)
+            base = base.loc[~base.index.duplicated(keep='last')]
+            days = pd.DatetimeIndex(self.returns.index)
+            if days.tz is not None:
+                days = days.tz_convert('Asia/Shanghai').tz_localize(None)
+            days = days.normalize()
+            sessions = days if benchmark_trade_days is None else days.union(pd.DatetimeIndex(benchmark_trade_days).normalize())
+            grid = base.reindex(base.index.union(sessions).sort_values())
+            aligned = grid.pct_change(fill_method=None).reindex(days)
             aligned.index = self.returns.index
             self.bench_returns = aligned
-            before = base.loc[base.index < days.min()] if len(days) else base.iloc[:0]
-            anchor = before.iloc[-1] if len(before) else base.iloc[0]
+            known = base.dropna()
+            before = known.loc[known.index < days.min()] if len(days) else known.iloc[:0]
+            anchor = before.iloc[-1] if len(before) else (known.iloc[0] if len(known) else np.nan)
             curve = base.reindex(days) / anchor
             curve.index = self.returns.index
             self.benchmark = pd.concat([pd.Series([1.], index=self.nav.index[:1]), curve])
@@ -454,9 +472,11 @@ class Analyst:
         if benchmark is not None:
             bench_nav = getattr(benchmark, 'nav', benchmark)
         elif benchmark_code:
+            returns = getattr(bt, 'daily_returns', None)
+            first = returns.index.min() if returns is not None and len(returns) else bt.nav.index.min()
             bench_nav = _load_benchmark_nav_from_code(
                 benchmark_code,
-                bt.nav.index.min(),
+                first,
                 bt.nav.index.max(),
                 benchmark_metric,
                 benchmark_table_names,
@@ -478,6 +498,7 @@ class Analyst:
             daily_pnl=getattr(bt, 'daily_pnl', None),
             rebalance_log=getattr(bt, 'rebalance_log', None),
             benchmark=bench_nav,
+            benchmark_trade_days=getattr(bt, 'trade_days', None),
             cost_price=getattr(bt, 'cost_price', None),
             factor_values=factor_values if factor_values is not None else getattr(bt, 'factor_values', None),
             daily_returns=getattr(bt, 'daily_returns', None), daily_amount=getattr(bt, 'daily_amount', None),
@@ -486,18 +507,25 @@ class Analyst:
             trade_cycles=getattr(bt, 'trade_cycles', None),
         )
         an.metadata.update(calculation_version=getattr(bt, 'calculation_version', 'legacy'),
-                           execution_policy=getattr(bt, 'execution_policy', None))
+                           execution_policy=getattr(bt, 'execution_policy', None),
+                           research_group_policy=getattr(bt, 'research_group_policy', None))
         return cls(an, name=name)
 
     @classmethod
     def from_excel(cls, filepath, benchmark=None, name='组合', **kwargs):
         """从 bt.dump_to_excel 导出的 xlsx 读回构建（dashboard 上传用）"""
         xls = pd.ExcelFile(filepath)
+        from betalens.backtest.exports import read_dump_table
+        manifest = (pd.read_excel(xls, sheet_name='table_manifest')
+                    if 'table_manifest' in xls.sheet_names else None)
+
+        def _has(sheet):
+            return sheet in xls.sheet_names or (manifest is not None and sheet in set(manifest['table']))
 
         def _read(sheet, index_col=0):
-            if sheet not in xls.sheet_names:
+            df = read_dump_table(xls, sheet, index_col=index_col, manifest=manifest)
+            if df is None:
                 return None
-            df = pd.read_excel(xls, sheet_name=sheet, index_col=index_col)
             if index_col == 0 and len(df.index):
                 try:
                     df.index = pd.to_datetime(df.index)
@@ -538,8 +566,8 @@ class Analyst:
         extras.update(kwargs)
         an = PortfolioAnalyzer(
             nav_series=nav,
-            weight=_read('daily_weight') if 'daily_weight' in xls.sheet_names else (
-                _read('actual_weight') if 'actual_weight' in xls.sheet_names else _read('weight')),
+            weight=_read('daily_weight') if _has('daily_weight') else (
+                _read('actual_weight') if _has('actual_weight') else _read('weight')),
             daily_position_value=_read('daily_position_value'),
             daily_pnl=_read('daily_pnl'), rebalance_log=rows('rebalance_log'),
             benchmark=benchmark, **extras,

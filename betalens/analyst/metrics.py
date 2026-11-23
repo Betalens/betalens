@@ -384,13 +384,14 @@ def group_nav(
     cost_ret: pd.DataFrame | None,
     factor_values: pd.DataFrame | None,
     n_quantiles: int, *, close_prices=None, execution_prices=None, schedule=None,
-    metric='close', price_time_map=None,
+    metric='close', price_time_map=None, execution_context=None,
 ) -> pd.DataFrame:
-    """研究调仓时等权、区间内漂移的理想分组净值；旧研究表保留兼容分支。"""
+    """按实际日期结算的分组账户；旧研究表保留兼容分支。"""
     if schedule is not None:
         from betalens.factor.research import ideal_group_nav
         return ideal_group_nav(close_prices, execution_prices, factor_values, schedule, n_quantiles,
-                               metric=metric, price_time_map=price_time_map)[0]
+                               metric=metric, price_time_map=price_time_map,
+                               execution_context=execution_context)[0]
     if cost_ret is not None and cost_ret.attrs.get('index_role') == 'execution_events':
         raise ValueError('成交事件收益不能按行号推导分组期限；请传入研究 schedule 和价格')
     if cost_ret is None or cost_ret.empty or factor_values is None or factor_values.empty:

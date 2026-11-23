@@ -11,9 +11,10 @@ def prepare(engine, feed_factory, error):
     engine._delist_rows=[];engine._valuation_adjustments=[];engine._delist_times={};engine._delist_dates={}
     engine._delist_closed=set()
     engine._normal_quote_gaps={};engine._market_gap_rows=[]
-    engine._execution_volumes={(code,day):volume for code,day,volume in
-        engine.market_bars[['code','trade_date','volume']].itertuples(index=False,name=None)} if 'volume' in engine.market_bars else None
+    engine._execution_volumes=None
     if not engine.check_trade_status or not engine.active_codes:return
+    if 'volume' in engine.market_bars:
+        engine._execution_volumes=engine.market_bars.pivot(index='trade_date',columns='code',values='volume')
     db=feed_factory(engine.trade_status_table)
     try:
         if hasattr(db,'query_trade_status_matrix'):
@@ -25,18 +26,20 @@ def prepare(engine, feed_factory, error):
         lifecycles=status.attrs.get('suspension_lifecycle',{})
         status.index=pd.DatetimeIndex(status.index).normalize()
         engine._status_daily=status.reindex(index=engine.trade_days,columns=engine.active_codes).astype('Int8')
-        if engine._status_daily.isna().any().any():
-            missing=engine._status_daily.isna().stack();missing=missing[missing]
-            raise error('停牌覆盖缺口，已中止回测: '+str(list(missing.index[:10])))
         by_code=engine.market_bars.groupby('code',sort=False).indices
-        for code in engine.active_codes:
-            panel=engine.market_bars.iloc[by_code.get(code,[])]
-            priced=set(panel.loc[panel.close.notna() & panel.raw_close.notna(),'trade_date'])
-            normal=engine._status_daily.index[engine._status_daily[code].eq(1)]
-            missing=[d for d in normal if d not in priced]
-            for day in missing:
+        days=engine._status_daily.index
+        codes=engine._status_daily.columns
+        quoted=np.zeros((len(days),len(codes)),dtype=bool)
+        day_locs=days.get_indexer(engine.market_bars.trade_date)
+        code_locs=codes.get_indexer(engine.market_bars.code)
+        priced=(day_locs>=0)&(code_locs>=0)&engine.market_bars.close.notna().to_numpy()&engine.market_bars.raw_close.notna().to_numpy()
+        quoted[day_locs[priced],code_locs[priced]]=True
+        values=engine._status_daily.to_numpy(dtype=np.int8,na_value=-128)
+        for column,code in enumerate(codes):
+            for day in days[np.flatnonzero(np.isin(values[:,column],[1,-128])&~quoted[:,column])]:
                 engine._normal_quote_gaps.setdefault(day,set()).add(code)
-                engine._market_gap_rows.append({'datetime':day,'code':code,'reason':'normal_day_missing_quote'})
+                reason='normal_day_missing_quote' if values[days.get_loc(day),column]==1 else 'unknown_day_missing_quote'
+                engine._market_gap_rows.append({'datetime':day,'code':code,'reason':reason})
         # Preserve the old target-time presentation without allocating a long
         # table for every stock/day. Execution uses the full daily matrix.
         target=engine._status_daily.reindex(engine.weight.index.normalize())
@@ -54,7 +57,7 @@ def prepare(engine, feed_factory, error):
             panel=engine.market_bars.iloc[by_code.get(code,[])].copy()
             if panel.empty:continue
             good=panel.trade_date.lt(retired)&panel.close.notna()&panel.raw_close.notna()
-            good &= panel.trade_date.map(lambda d: d in engine._status_daily.index and engine._status_daily.at[d,code]==1)
+            good &= engine._status_daily[code].reindex(panel.trade_date).eq(1).fillna(False).to_numpy()
             if 'volume' in panel:good &= panel.volume.fillna(0).gt(0)
             candidates=panel.loc[good,'trade_date']
             if len(candidates):
@@ -72,11 +75,16 @@ def permitted(engine,code,at,order):
         return True  # A flat no-op cannot trade, even when there is no quote.
     day=at.normalize()
     value=engine._status_daily.at[day,code] if day in engine._status_daily.index else None
-    reason='suspended' if value==0 else 'not_listed' if value==-1 else 'unknown' if value is None or pd.isna(value) else None
-    if day not in engine._status_daily.index:reason='not_open'
+    reason=None
+    if value is None:reason='not_open'
+    elif pd.isna(value):
+        require_known_status(engine,code,day)
+    elif value==0:reason='suspended'
+    elif value==-1:reason='not_listed'
     if code in engine._delist_closed or day>=engine._delist_dates.get(code,pd.Timestamp.max.normalize()):reason='delisted'
     if reason is None and engine._execution_volumes is not None:
-        volume=engine._execution_volumes.get((code,day))
+        volumes=engine._execution_volumes
+        volume=volumes.at[day,code] if day in volumes.index and code in volumes else None
         if volume is None or pd.isna(volume):
             from .backtest import BacktestDataError
             raise BacktestDataError('正常交易日缺少成交量，不能模拟成交: '+code+' '+str(day.date()))
@@ -88,6 +96,14 @@ def permitted(engine,code,at,order):
             engine._execution_block_rows.append({'datetime':at,'code':code,'order_id':order['order_id'],'reason':reason})
         return False
     return True
+
+
+def require_known_status(engine,code,day):
+    from .backtest import BacktestDataError
+
+    if code in engine._normal_quote_gaps.get(day, ()):
+        raise BacktestDataError('交易状态未确认或缺少有效行情，已中止回测: '+code+' '+str(day.date()))
+    raise BacktestDataError('停牌覆盖缺口，已中止回测: '+code+' '+str(day.date()))
 
 
 def delisting_events(engine,at):

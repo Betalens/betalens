@@ -37,12 +37,13 @@ class Datafeed:
         return query_backtest_bars(self, self.sheet, codes, start_date, end_date, metrics)
 
     def query_daily_market(self, codes=None, start_date=None, end_date=None, metrics=("close",), *, as_of=None, filters=None):
+        """Return a mapping from requested fields to trade-date × security panels."""
         from .daily import query_daily_market
         return query_daily_market(self, self.sheet, codes, start_date, end_date, metrics, as_of=as_of, filters=filters)
 
-    def query_backtest_calendar(self, start_date, end_date):
+    def query_backtest_calendar(self, start_date, end_date, *, exchange="SSE"):
         from .backtest import query_backtest_calendar
-        return query_backtest_calendar(self, start_date, end_date)
+        return query_backtest_calendar(self, start_date, end_date, exchange=exchange)
 
     def query_trade_risks(self, codes, dates):
         from .status import query_trade_risks
@@ -52,7 +53,7 @@ class Datafeed:
         params = self._require(params, ("dates",))
         return query.query_trade_status(self, self.sheet, params.get("codes"), params["dates"], params.get("metric", "交易状态"))
 
-    def query_trade_status_matrix(self, codes, dates, *, granularity='instant'):
+    def query_trade_status_matrix(self, codes, dates, *, granularity='instant', missing_quote_policy='unknown'):
         """Return a nullable Int8 matrix; each call verifies publication contents.
 
         A bounded per-subscription cache reuses derived matrices only after the
@@ -62,11 +63,24 @@ class Datafeed:
             raise ValueError('granularity 须为 instant 或 day')
         if granularity == 'day':
             from .suspension_daily import daily_status
-            return daily_status(self,codes,dates)
+            return daily_status(self,codes,dates,missing_quote_policy=missing_quote_policy)
+        if missing_quote_policy != 'unknown':
+            raise ValueError("missing_quote_policy 仅适用于 day granularity")
         if self.sheet != 'stock_suspension_intervals_versions':
             raise NotImplementedError('状态矩阵仅支持可信停牌参考表')
         return query._strict_trade_status(self, self.sheet, codes, dates,
                                          pit_policy=self.pit_policy, matrix=True)
+
+    def query_suspension_events(self, codes, dates, *, next_open_dates=None):
+        """Return verified suspension events with parsed timing and quality.
+
+        Missing or malformed timing remains explicit; any verified ``S``
+        event blocks execution for the full daily backtest session.
+        """
+        if self.sheet != 'stock_suspension_intervals_versions':
+            raise NotImplementedError('停牌事件查询仅支持可信停牌参考表')
+        from .suspension_daily import query_suspension_events
+        return query_suspension_events(self, codes, dates, next_open_dates=next_open_dates)
 
     def query_suspension_matrix(self, codes, dates):
         """Daily boolean flags; nonlisted, closed and unproven cells are NA."""

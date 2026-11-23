@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from math import isfinite
+from functools import lru_cache
 
 from .contracts import available, local_time, timestamp, VersionConflictError
 from .readers import get_reader, identifier, require_columns
@@ -50,8 +51,14 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
         markets[code] = market
     records, selected = [], {}
     business_dates, available_times = {}, {}
+
+    @lru_cache(maxsize=8192)
+    def eligible(at, basis, quality):
+        return available(dict(available_at=at, availability_basis=basis,
+                              data_quality_status=quality), policy=policy)
+
     for row in rows:
-        if not available(row, policy=policy):
+        if not eligible(row['available_at'], row['availability_basis'], row['data_quality_status']):
             continue
         if row["asset_type"] != "stock":
             raise ValueError("整数成交目前仅支持沪深A股: " + row["security_code"])
@@ -101,9 +108,9 @@ def query_backtest_bars(source, table_name, codes, start_date, end_date=None,
     return pd.DataFrame(records, columns=result_columns).sort_values(["trade_date", "code"]).reset_index(drop=True)
 
 
-def query_backtest_calendar(source, start_date, end_date):
+def query_backtest_calendar(source, start_date, end_date, *, exchange="SSE"):
     reader = get_reader(source)
     with reader.snapshot():
-        return calendar_days(reader, timestamp(start_date), timestamp(end_date),
+        return calendar_days(reader, timestamp(start_date), timestamp(end_date), exchange=exchange,
                              table_name="trade_calendar_versions" if source.pit_policy == "strict" else "trade_calendar",
                              pit_policy=source.pit_policy)

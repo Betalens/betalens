@@ -1,11 +1,26 @@
 """Daily market observations retain business dates and source availability."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from functools import lru_cache
+from math import isnan
+
+import numpy as np
 import pandas as pd
 
 from .contracts import available, local_time, timestamp, VersionConflictError
 from .query import _codes, _query_fields
 from .readers import get_reader, require_columns, MARKET_TABLES
+
+
+def _subscription_identity(source):
+    """Comparable local provenance, excluding passwords; not a cross-run cache key."""
+    config = getattr(getattr(source, '_reader', None), 'config', None)
+    backend = getattr(source, 'backend', None)
+    if config is None or backend not in {'postgres', 'clickhouse'}:
+        return None
+    keys = ('host', 'port', 'dbname', 'schema', 'user') if backend == 'postgres' else ('url', 'database', 'user')
+    return (source.sheet, backend, source.pit_policy, *(config.get(key) for key in keys))
 
 
 def year_ranges(start_date, end_date):
@@ -31,23 +46,20 @@ def market_windows(reader, table, codes, start_date, end_date, columns):
 
 
 def query_daily_market(source, table_name, codes=None, start_date=None, end_date=None,
-                       metrics=("close",), *, as_of=None, filters=None):
+                       metrics=("close",), *, as_of=None, filters=None) -> dict[str, pd.DataFrame]:
+    """Return one trade-date by security panel per requested physical field."""
     reader = get_reader(source)
     metrics = [metrics] if isinstance(metrics, str) else list(dict.fromkeys(metrics))
     if not metrics:
         raise ValueError('metrics 至少需要一个物理价格字段')
     codes = _codes(codes)
+    windows = [(start_date, end_date)]
     if start_date is not None and end_date is not None:
         projected = ["security_code", "event_date", "available_at", "availability_basis",
                      "data_quality_status", "trade_date", "asset_type", *metrics]
         windows = market_windows(reader, table_name, codes, start_date, end_date, projected)
-        if len(windows) > 1:
-            # PG keeps one REPEATABLE READ snapshot across bounded requests.
-            # Each request stays below normal SQL/HTTP time and memory limits.
-            with reader.snapshot():
-                frames = [query_daily_market(source, table_name, codes, lo, hi, metrics,
-                                             as_of=as_of, filters=filters) for lo, hi in windows]
-            return pd.concat(frames, ignore_index=True).sort_values(['trade_date', 'code', 'metric']).reset_index(drop=True)
+        if not windows:
+            raise ValueError("开始时间不能晚于结束时间")
     policy = getattr(source, "pit_policy", "research")
     fields, predicates = {}, []
     with reader.snapshot():
@@ -58,42 +70,77 @@ def query_daily_market(source, table_name, codes=None, start_date=None, end_date
         fields.update(trade_date="date", asset_type="text")
         if codes is not None:
             predicates.append(("security_code", "IN", codes))
-        for value, operator in ((start_date, ">="), (end_date, "<=")):
-            if value is not None:
-                predicates.append(("trade_date", operator, local_time(timestamp(value)).date()))
-        rows = reader.rows(table_name, list(fields), predicates)
-    result, seen = [], {}
-    business_dates, available_times = {}, {}
-    for row in rows:
-        if not available(row, as_of, policy):
+        pieces = []
+        for lo, hi in windows:
+            bounds = [("trade_date", operator, local_time(timestamp(value)).date())
+                      for value, operator in ((lo, ">="), (hi, "<=")) if value is not None]
+            pieces.append(_market_panels(reader.rows(table_name, list(fields), predicates + bounds),
+                                         metrics, policy, as_of))
+    if len(pieces) == 1:
+        return pieces[0]
+    result = {}
+    for metric in metrics:
+        panels = [part[metric] for part in pieces if not part[metric].empty]
+        if not panels:
+            result[metric] = pieces[0][metric]
             continue
-        day, at = row['trade_date'], row['available_at']
-        if day not in business_dates:
-            business_dates[day] = pd.Timestamp(day)
-        if at not in available_times:
-            if len(available_times) >= 1024:
-                available_times.clear()
-            available_times[at] = local_time(at)
-        for metric in metrics:
-            record = dict(code=row["security_code"], trade_date=business_dates[day],
-                          metric=metric, value=float(row[metric]) if row[metric] is not None else float("nan"),
-                          available_at=available_times[at], asset_type=row["asset_type"],
-                          availability_basis=row["availability_basis"], data_quality_status=row["data_quality_status"],
-                          pit_policy=policy)
-            key = (record["code"], record["trade_date"], metric)
-            if key in seen:
-                old = seen[key]
-                if any(not ((pd.isna(old[k]) and pd.isna(v)) or old[k] == v) for k, v in record.items()):
-                    raise VersionConflictError("同一业务日期存在冲突行情: " + str(key))
-                continue
-            seen[key] = record
-            result.append(record)
-    columns = ["trade_date", "code", "metric", "value", "available_at", "asset_type",
-               "availability_basis", "data_quality_status", "pit_policy"]
-    return pd.DataFrame(result, columns=columns).sort_values(["trade_date", "code", "metric"]).reset_index(drop=True)
+        combined = pd.concat(panels).sort_index(axis=1)
+        combined.attrs = {"pit_policy": policy, "availability_upper": {
+            day: at for panel in panels for day, at in panel.attrs["availability_upper"].items()}}
+        result[metric] = combined
+    return result
+
+
+def _market_panels(rows, metrics, policy, as_of):
+    cutoff = timestamp(as_of) if as_of is not None else None
+
+    @lru_cache(maxsize=8192)
+    def eligibility(at, basis, quality):
+        row = {"available_at": at, "availability_basis": basis, "data_quality_status": quality}
+        return local_time(at) if available(row, cutoff, policy) else None
+
+    seen, latest, codes = {}, {}, set()
+    for row in rows:
+        basis, quality = row["availability_basis"], row["data_quality_status"]
+        at = eligibility(row["available_at"], basis, quality)
+        if at is None:
+            continue
+        day, code = row["trade_date"], row["security_code"]
+        values = tuple(float(row[m]) if row[m] is not None else np.nan for m in metrics)
+        key = (day, code)
+        identity = (at, row["asset_type"], basis, quality)
+        if key in seen:
+            old_identity, old_values = seen[key]
+            if old_identity != identity or any(a != b and not (isnan(a) and isnan(b))
+                                               for a, b in zip(old_values, values)):
+                raise VersionConflictError(f"同一业务日期存在冲突行情: {(code, day)}")
+            continue
+        seen[key] = identity, values
+        codes.add(code)
+        if day not in latest or at > latest[day]:
+            latest[day] = at
+
+    days, codes = sorted(latest), sorted(codes)
+    date_position = {day: i for i, day in enumerate(days)}
+    code_position = {code: i for i, code in enumerate(codes)}
+    values = np.full((len(metrics), len(days), len(codes)), np.nan)
+    for (day, code), (_, row_values) in seen.items():
+        values[:, date_position[day], code_position[code]] = row_values
+    index = pd.DatetimeIndex(days, name="trade_date").normalize()
+    columns = pd.Index(codes, name="code", dtype=object)
+    upper = {day.isoformat(): latest[day].isoformat() for day in days}
+    panels = {}
+    for i, metric in enumerate(metrics):
+        panel = pd.DataFrame(values[i], index=index, columns=columns)
+        panel.attrs = {"availability_upper": upper.copy(), "pit_policy": policy}
+        panels[metric] = panel
+    return panels
 
 
 def daily_wide(frame, metric):
+    """Select a panel, or convert a legacy externally supplied long table."""
+    if isinstance(frame, Mapping):
+        return frame[metric]
     selected = frame.loc[frame["metric"].eq(metric)].copy()
     if selected.empty:
         return pd.DataFrame()

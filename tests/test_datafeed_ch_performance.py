@@ -75,11 +75,11 @@ def test_small_cross_year_query_keeps_rows_with_different_event_dates():
                             quote(at='2025-01-02 15:00', value=20)])
     reader.backend = 'clickhouse'
     result = query_daily_market(reader, 'market_daily_post_adjusted', ['A'], '2024-12-31', '2025-01-02')
-    assert result.value.tolist() == [10, 20]
+    assert result['close']['A'].tolist() == [10, 20]
     assert reader.calls == ['market_daily_post_adjusted']
     reader.backend = 'postgres'
     reader.calls.clear()
-    pd.testing.assert_frame_equal(result, query_daily_market(reader, 'market_daily_post_adjusted', ['A'], '2024-12-31', '2025-01-02'))
+    pd.testing.assert_frame_equal(result['close'], query_daily_market(reader, 'market_daily_post_adjusted', ['A'], '2024-12-31', '2025-01-02')['close'])
     assert len(reader.calls) == 2
 
 

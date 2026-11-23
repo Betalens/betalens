@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 import pandas as pd
 
-from .contracts import INDUSTRY_COLUMNS, PITUnavailableError, VersionConflictError, frame, local_time, timestamp, available, pit_policy as resolve_policy
+from .contracts import INDUSTRY_COLUMNS, PITUnavailableError, VersionConflictError, frame, local_time, timestamp, available, digest, pit_policy as resolve_policy
 from .query import _codes, _name_rows, historical_name
 from .readers import get_reader, require_columns
 from .reference import load_reference, known_scopes
@@ -74,8 +75,9 @@ def _scheme_label(code, level):
     return "申万" + label + "（" + code[2:] + "）" if code.startswith("SW") else "中信" + label
 
 
-def _industry_frame(reader, scopes, codes, dates, scheme_code, level):
-    names = _name_rows(reader, codes) if codes and dates else {}
+def _industry_frame(reader, scopes, codes, dates, scheme_code, level, *, names=None, labels_only=False):
+    if names is None:
+        names = _name_rows(reader, codes) if codes and dates else {}
     snapshots = {}
     for date in dates:
         at = timestamp(date)
@@ -103,6 +105,9 @@ def _industry_frame(reader, scopes, codes, dates, scheme_code, level):
             if len(candidates) > 1:
                 raise VersionConflictError(f"行业区间或分类版本重叠: {code}/{date}；请指定版本")
             hit = candidates[0] if candidates else {}
+            if labels_only:
+                records.append({'code': code, 'query_date': local_time(at), 'ind_name': hit.get('industry_name')})
+                continue
             ind_code = hit.get("industry_code")
             digits = re.sub(r"\D", "", str(ind_code or ""))
             remark = {"ind_name": hit.get("industry_name"), "ind_code": ind_code,
@@ -112,6 +117,8 @@ def _industry_frame(reader, scopes, codes, dates, scheme_code, level):
                 "effective_dt": pd.Timestamp(hit["valid_from"]) if hit else pd.NaT,
                 "sec_name": historical_name(names, code, at, "strict"), "industry_value": float(digits) if digits else None,
                 "remark": remark, **remark})
+    if labels_only:
+        return pd.DataFrame(records, columns=['code', 'query_date', 'ind_name'])
     return frame(records, INDUSTRY_COLUMNS, numeric=("industry_value",), times=("query_date", "effective_dt"))
 
 
@@ -232,14 +239,35 @@ def research_industry(source, codes, dates, scheme_code=None, level=1):
     with reader.snapshot():
         schemes, dimensions, memberships = _research_rows(reader, codes)
         names = _name_rows(reader, codes)
+    records = _research_records(schemes, dimensions, memberships, names,
+                                [(at, codes) for at in dates], scheme_code, level)
+    # Keep the same code-major order as the strict implementation, including duplicate inputs.
+    result = frame(records, INDUSTRY_COLUMNS, numeric=("industry_value",), times=("query_date", "effective_dt"))
+    order = [i for n in range(len(codes)) for i in range(n, len(records), len(codes))]
+    return result.iloc[order].reset_index(drop=True)
+
+
+def _research_records(schemes, dimensions, memberships, names, requests, scheme_code, level,
+                      *, labels_only=False, by_code=None):
+    if by_code is None:
+        by_code = {}
+        for row in memberships:
+            by_code.setdefault(row['security_code'], []).append(row)
+
+    @lru_cache(maxsize=8192)
+    def eligible(available_at, basis, quality, at):
+        return available(dict(available_at=available_at, availability_basis=basis,
+                              data_quality_status=quality), at)
+
     records = []
-    for at in dates:
+    for at, codes in requests:
         selected = _research_scheme(schemes, at, scheme_code)
         scheme = next(row for row in schemes if row["scheme_code"] == selected)
         day = local_time(at).date()
         hits = {}
-        for row in memberships:
-            if row["scheme_code"] != selected or not available(row, at):
+        for row in (row for code in dict.fromkeys(codes) for row in by_code.get(code, ())):
+            if row["scheme_code"] != selected or not eligible(
+                    row['available_at'], row['availability_basis'], row['data_quality_status'], at):
                 continue
             if row["valid_from"] is None or row["valid_from"] > day or (row["valid_to"] is not None and day >= row["valid_to"]):
                 continue
@@ -256,6 +284,9 @@ def research_industry(source, codes, dates, scheme_code=None, level=1):
             hit = hits.get(code)
             ind_code = hit["industry_code"] if hit else None
             name = dimensions[(selected, ind_code)][0] if hit else None
+            if labels_only:
+                records.append({'code': code, 'query_date': local_time(at), 'ind_name': name})
+                continue
             label = _scheme_label(selected, level)
             remark = {"scheme_code": selected, "scheme": label, "ind_code": ind_code,
                 "ind_name": name, "pit_policy": "research",
@@ -267,13 +298,125 @@ def research_industry(source, codes, dates, scheme_code=None, level=1):
             digits = re.sub(r"\D", "", ind_code or "")
             records.append({"code": code, "query_date": local_time(at),
                 "effective_dt": pd.Timestamp(hit["valid_from"]) if hit else pd.NaT,
-                "sec_name": historical_name(names, code, at),
+                "sec_name": historical_name(names, code, at) if names.get(code) else None,
                 "industry_value": float(digits) if digits else None, "remark": remark,
                 "ind_name": name, "ind_code": ind_code, "scheme": label})
-    # Keep the same code-major order as the strict implementation, including duplicate inputs.
-    result = frame(records, INDUSTRY_COLUMNS, numeric=("industry_value",), times=("query_date", "effective_dt"))
-    order = [i for n in range(len(codes)) for i in range(n, len(records), len(codes))]
-    return result.iloc[order].reset_index(drop=True)
+    return records
+
+
+class _IndustryLabelSnapshot:
+    """One call's frozen inputs; never retained on a subscription or globally.
+
+    PG captures these within one read transaction. CH freezes the rows actually
+    read (and publication cut for strict scopes), not a cross-table transaction.
+    """
+
+    def __init__(self, source, codes, scheme_code=None, *, level=1):
+        self.source, self.scheme_code = source, scheme_code
+        self.level = _parameters(scheme_code, level)
+        self.codes = frozenset(codes)
+        self.by_code = {}
+        reader = get_reader(source)
+        if source.sheet == DEFAULT_TABLE and resolve_policy(source) == 'strict':
+            raise PITUnavailableError("strict 行业查询须显式使用 stock_industry_membership_versions")
+        with reader.snapshot():
+            if source.sheet == DEFAULT_TABLE:
+                self.schemes, self.dimensions, memberships = _research_rows(reader, codes)
+                for row in memberships:
+                    self.by_code.setdefault(row['security_code'], []).append(row)
+                self.fingerprint = digest({'schemes': self.schemes,
+                    'dimensions': sorted((key, value) for key, value in self.dimensions.items()), 'memberships': memberships})
+            elif source.sheet == VERSION_TABLE:
+                self.scopes = load_reference(reader, 'industry', codes=None if scheme_code is None else codes)
+                self.fingerprint = digest(sorted({(s['revision_id'], s['_manifest_hash']) for s in self.scopes}))
+            else:
+                raise NotImplementedError("行业查询仅支持 stock_industry_membership_versions")
+        self.consistency = ('repeatable_read' if getattr(reader, 'backend', None) == 'postgres'
+                            else 'frozen_read_inputs')
+
+    def labels(self, requested):
+        codes = {code for group in requested.values() for code in group}
+        if not codes <= self.codes:
+            raise ValueError('行业快照不覆盖请求证券')
+        if self.source.sheet == DEFAULT_TABLE:
+            records = _research_records(self.schemes, self.dimensions, (), {}, requested.items(),
+                                        self.scheme_code, self.level, labels_only=True, by_code=self.by_code)
+            return pd.DataFrame(records, columns=['code', 'query_date', 'ind_name'])
+        pieces = []
+        for at, wanted in requested.items():
+            current = self.scopes if self.scheme_code is None else [s for s in self.scopes
+                if s['selector'].get('security_code') in wanted]
+            pieces.append(_industry_frame(get_reader(self.source), current, wanted, [at], self.scheme_code,
+                                          self.level, names={}, labels_only=True))
+        return pd.concat(pieces, ignore_index=True)
+
+
+def iter_industry_label_panels(source, codes, dates, scheme_code=None, *, level=1, chunk_size=30):
+    """Yield daily label panels from one frozen read, retaining per-date visibility.
+
+    Each yielded frame has local-midnight dates and security-code columns. No
+    missing membership is filled from another date or classification version.
+    """
+    chunk_size = int(chunk_size)
+    if chunk_size < 1:
+        raise ValueError('chunk_size 必须为正整数')
+    codes = list(dict.fromkeys(_codes(codes, required=True)))
+    dates = [dates] if isinstance(dates, str) else list(dates)
+    days = sorted({local_time(timestamp(day)).normalize() for day in dates})
+    if not codes or not days:
+        return
+    snapshot = _IndustryLabelSnapshot(source, codes, scheme_code, level=level)
+    provenance = dict(fingerprint=snapshot.fingerprint, consistency=snapshot.consistency,
+                      scheme_code=scheme_code, level=snapshot.level, pit_policy=resolve_policy(source))
+    for offset in range(0, len(days), chunk_size):
+        chunk = days[offset:offset + chunk_size]
+        labels = snapshot.labels({timestamp(day): codes for day in chunk})
+        panel = labels.pivot(index='query_date', columns='code', values='ind_name').reindex(index=chunk, columns=codes)
+        panel.attrs['industry_snapshot'] = dict(provenance)
+        yield panel
+
+
+def _query_industry_pairs(source, pairs, scheme_code=None, *, level=1, snapshot=None):
+    """Read a bounded batch of exact (date, code) pairs in one snapshot.
+
+    This is an internal panel path: unrelated Cartesian pairs must not acquire
+    labels or trigger conflicts. Public query_industry keeps its code-major
+    Cartesian contract, including duplicate inputs.
+    """
+    table = source.sheet
+    policy = resolve_policy(source)
+    if table == DEFAULT_TABLE and policy == 'strict':
+        raise PITUnavailableError("strict 行业查询须显式使用 stock_industry_membership_versions")
+    if table not in {DEFAULT_TABLE, VERSION_TABLE}:
+        raise NotImplementedError("行业查询仅支持 stock_industry_membership_versions")
+    level = _parameters(scheme_code, level)
+    requested = {}
+    for date, code in pairs:
+        requested.setdefault(timestamp(date), {})[code] = None
+    requested = {at: list(wanted) for at, wanted in requested.items()}
+    codes = _codes(list(dict.fromkeys(code for group in requested.values() for code in group)), required=True)
+    if not codes:
+        return frame([], INDUSTRY_COLUMNS, numeric=('industry_value',), times=('query_date', 'effective_dt'))
+    if snapshot is not None:
+        if snapshot.source is not source or snapshot.scheme_code != scheme_code or snapshot.level != level:
+            raise ValueError('行业快照来源或查询口径不匹配')
+        return snapshot.labels(requested)
+    reader = get_reader(source)
+    with reader.snapshot():
+        names = _name_rows(reader, codes)
+        if table == DEFAULT_TABLE:
+            schemes, dimensions, memberships = _research_rows(reader, codes)
+            records = _research_records(schemes, dimensions, memberships, names,
+                                        requested.items(), scheme_code, level)
+            return frame(records, INDUSTRY_COLUMNS, numeric=('industry_value',), times=('query_date', 'effective_dt'))
+        # Automatic scheme selection retains the same global evidence as the public API.
+        scopes = load_reference(reader, 'industry', codes=None if scheme_code is None else codes)
+        pieces = []
+        for at, wanted in requested.items():
+            wanted_set = set(wanted)
+            current = scopes if scheme_code is None else [s for s in scopes if s['selector'].get('security_code') in wanted_set]
+            pieces.append(_industry_frame(reader, current, wanted, [at], scheme_code, level, names=names))
+        return pd.concat(pieces, ignore_index=True)
 
 
 def research_members(source, industry, date, scheme_code, by, level):

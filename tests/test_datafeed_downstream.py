@@ -6,10 +6,11 @@ import pandas as pd
 import pytest
 
 from betalens.datafeed.daily import query_daily_market, daily_wide
+from betalens.datafeed.contracts import VersionConflictError
 from betalens.factor.research import (build_rebalance_schedule, weights_on_schedule,
     build_forward_returns, ideal_group_nav)
 from betalens.analyst.trades import build_trade_cycles
-from betalens.eventstudy.eventstudy import EventStudy, _get_day0_trade_day_loc
+from betalens.eventstudy.eventstudy import EventStudy, _get_day0_trade_day_loc, _get_window_returns
 from datafeed_support import market_reader, quote
 from test_backtest import bars, simulate
 
@@ -19,8 +20,6 @@ def test_daily_market_uses_trade_date_even_if_available_next_day():
                 event_date=pd.Timestamp('2024-01-02').date())
     source = SimpleNamespace(_reader=market_reader([row]), pit_policy='strict')
     data = query_daily_market(source, 'market_daily_post_adjusted', ['A'], '2024-01-02', '2024-01-02')
-    assert data.iloc[0].trade_date == pd.Timestamp('2024-01-02')
-    assert data.iloc[0].available_at == pd.Timestamp('2024-01-03')
     wide = daily_wide(data, 'close')
     assert wide.index[0] == pd.Timestamp('2024-01-02')
     assert wide.attrs['availability_upper']['2024-01-02'].startswith('2024-01-03')
@@ -30,7 +29,27 @@ def test_daily_market_supports_stock_fund_and_index_without_share_rules():
     rows = [quote(code=code, asset_type=kind) for code, kind in [('A', 'stock'), ('B', 'fund'), ('C', 'index')]]
     source = SimpleNamespace(_reader=market_reader(rows), pit_policy='strict')
     data = query_daily_market(source, 'market_daily_post_adjusted', ['A', 'B', 'C'], metrics=['close'])
-    assert set(data.asset_type) == {'stock', 'fund', 'index'}
+    assert list(data['close'].columns) == ['A', 'B', 'C']
+
+
+def test_daily_market_wide_retains_missing_cells_metadata_and_conflicts():
+    jan = quote(code='B', at='2024-01-02 14:00', value=1, open=None)
+    late = quote(code='A', at='2024-02-05 14:00', trade_date=pd.Timestamp('2024-02-01').date(),
+                 value=2, open=3)
+    source = market_reader([late, jan, jan.copy()])
+    panels = query_daily_market(source, 'market_daily_post_adjusted', metrics=['open', 'close', 'open'])
+    assert list(panels) == ['open', 'close']
+    assert list(panels['open'].columns) == ['A', 'B']
+    assert panels['open'].loc['2024-02-01', 'A'] == 3
+    assert panels['open'].loc['2024-01-02'].isna().all()
+    assert panels['close'].loc['2024-01-02', 'B'] == 1
+    assert panels['open'].attrs['availability_upper']['2024-02-01'] == '2024-02-05T14:00:00'
+    earlier = query_daily_market(source, 'market_daily_post_adjusted', metrics='close', as_of='2024-02-03')
+    assert earlier['close'].columns.tolist() == ['B']
+    assert query_daily_market(source, 'market_daily_post_adjusted', codes=['Z'])['close'].empty
+    source = market_reader([jan, {**jan, 'asset_type': 'fund'}])
+    with pytest.raises(VersionConflictError):
+        query_daily_market(source, 'market_daily_post_adjusted')
 
 
 def test_schedule_maps_previous_signal_day_and_blocks_late_availability():
@@ -157,6 +176,43 @@ def test_event_excess_is_difference_of_interval_returns(calendar):
     assert result['price_matrix'].loc[2].iloc[0] == pytest.approx(.21 - .1025)
 
 
+def test_event_legacy_filters_code_and_field_and_never_bridges_a_gap():
+    days = pd.bdate_range('2024-01-02', periods=4)
+    rows = pd.DataFrame({
+        'trade_date': [days[0], days[1], days[1], days[2], days[3]],
+        'code': ['A', 'B', 'A', 'A', 'A'],
+        'metric': ['close', 'close', 'open', 'close', 'close'],
+        'value': [100., 4., 200., 121., 133.1],
+    })
+    study = EventStudy(SimpleNamespace(query_daily_market=lambda **kw: rows))
+    prices = study._daily_prices('A', days[0], days[-1], 'close')
+    returns = _get_window_returns(prices, days[1], 0, 2, trade_days=days)
+    assert returns.iloc[:2].isna().all()
+    assert returns.iloc[2] == pytest.approx(.1)
+    rows.loc[len(rows)] = rows.iloc[0]
+    with pytest.raises(ValueError, match='重复'):
+        _get_window_returns(study._daily_prices('A', days[0], days[-1], 'close'), days[1], 0, 2, trade_days=days)
+
+
+def test_event_uses_calendar_from_the_price_subscription(monkeypatch):
+    calendar_calls = []
+    days = pd.bdate_range('2024-01-01', '2024-01-10')
+
+    def calendar_from_feed(start, end, *, exchange):
+        calendar_calls.append(exchange)
+        return days[(days >= start) & (days <= end)]
+
+    feed = SimpleNamespace(query_backtest_calendar=calendar_from_feed,
+        query_daily_market=lambda **kw: {'close': pd.DataFrame({'A': np.arange(10., 10. + len(days))}, index=days)})
+    monkeypatch.setattr('betalens.eventstudy.eventstudy.get_absolute_trade_days',
+                        lambda *args, **kw: pytest.fail('used default calendar instead of the price subscription'))
+    result = EventStudy(feed).analyze(pd.Series(1, index=pd.to_datetime(['2024-01-03 10:00'])),
+        'A', exchange='SZSE', window_before=1, window_after=1,
+        holding_periods={'days': [1], 'months': []})
+    assert calendar_calls == ['SZSE']
+    assert result['returns_matrix'].at[0, 0] == pytest.approx(12 / 11 - 1)
+
+
 def test_event_utc_and_exact_observation_time_use_shanghai_boundary():
     days = pd.bdate_range('2024-01-02', periods=3)
     assert _get_day0_trade_day_loc(days, pd.Timestamp('2024-01-02 07:00Z')) == 1
@@ -183,6 +239,7 @@ def test_analysis_roundtrip_and_first_month_fees(simulate, tmp_path):
 def test_window_evaluation_keeps_first_return_and_actual_risk_metrics(simulate):
     from betalens.analyst import BacktestEvaluation
     panel = bars({'A': [100, 90, 80, 80]})
+    panel['volume'] = 1.
     targets = pd.DataFrame({'A': [.9]}, index=pd.to_datetime(['2024-01-02']))
     bt = simulate(panel, targets, risk={'stop_loss': .08})
     result = BacktestEvaluation.from_backtest(bt).window('2024-01-03', '2024-01-05')
@@ -202,9 +259,10 @@ def test_benchmark_uses_adjusted_close_and_aligns_daily_returns(simulate, monkey
             calls.append(table)
         def query_daily_market(self, codes, start_date, end_date, metrics):
             assert metrics == ['close']
-            return pd.DataFrame(dict(trade_date=pd.bdate_range('2024-01-01', periods=4),
-                code=['I'] * 4, metric=['close'] * 4, value=[100., 110., 121., 133.1],
-                available_at=pd.bdate_range('2024-01-01', periods=4)))
+            return {'close': pd.DataFrame({'I': [100., 110., 121., 133.1]},
+                                          index=pd.bdate_range('2024-01-01', periods=4))}
+        def query_backtest_calendar(self, start, end):
+            return pd.bdate_range(start, end)
         def close(self):
             pass
     monkeypatch.setattr('betalens.datafeed.Datafeed', BenchmarkFeed)
@@ -213,6 +271,87 @@ def test_benchmark_uses_adjusted_close_and_aligns_daily_returns(simulate, monkey
     assert calls == ['market_daily_post_adjusted']
     pd.testing.assert_index_equal(analyst.an.bench_returns.index, bt.daily_returns.index)
     np.testing.assert_allclose(analyst.an.bench_returns, .1)
+
+
+@pytest.mark.parametrize('explicit_null', [True, False])
+def test_benchmark_cannot_bridge_an_unpriced_session(monkeypatch, explicit_null):
+    from betalens.analyst import Analyst
+    days = pd.bdate_range('2024-01-02', periods=6)
+    # Missing the session just before the first evaluation day and one within it.
+    prices = pd.DataFrame({'I': [100., np.nan, 121., np.nan, 144., 158.4]}, index=days)
+    if not explicit_null:
+        prices = prices.dropna()
+    feed = SimpleNamespace(query_daily_market=lambda **kw: {'close': prices},
+        query_backtest_calendar=lambda start, end: pd.bdate_range(start, end), close=lambda: None)
+    monkeypatch.setattr('betalens.datafeed.Datafeed', lambda *a: feed)
+    bt = SimpleNamespace(nav=pd.Series([1., 1.1, 1.2, 1.3, 1.4], index=days[1:]),
+                         daily_returns=pd.Series(.01, index=days[2:]), trade_days=days[2:])
+    analysis = Analyst.from_backtest(bt, benchmark_code='I').an
+    np.testing.assert_allclose(analysis.bench_returns, [np.nan, np.nan, np.nan, .1], equal_nan=True)
+    assert analysis.benchmark.loc[days[2]] == pytest.approx(1.)
+    assert pd.isna(analysis.benchmark.loc[days[3]])
+
+
+def test_research_retains_security_with_no_observations(monkeypatch):
+    from betalens.factor.research import attach_research
+    days = pd.bdate_range('2024-01-02', periods=4)
+    panel = pd.DataFrame({'A': [100., 110., 130.]}, index=days.delete(2))
+    feed = SimpleNamespace(query_daily_market=lambda *args, **kw: {'close': panel}, close=lambda: None)
+    monkeypatch.setattr('betalens.datafeed.Datafeed', lambda *a: feed)
+    bt = SimpleNamespace(end=days[-1], trade_days=days)
+    values = pd.DataFrame({'signal_date': [days[0]] * 2 + [days[1]], 'code': ['A', 'B', 'A'], 'group': [1, 1, 1]})
+    schedule = build_rebalance_schedule(days[:2], days[1:3])
+    attach_research(bt, values, schedule, 1)
+    rows = bt.research_forward_returns.set_index(['signal_date', 'code'])
+    assert rows.loc[(days[0], 'A'), 'valid']
+    assert rows.loc[(days[0], 'B'), 'reason'] == 'missing_price'
+    assert pd.isna(rows.loc[(days[0], 'B'), 'return'])
+    assert bt.research_group_coverage.iloc[0].coverage == .5
+    assert bt.research_group_coverage['datetime'].dt.normalize().eq(days[2]).any()
+    assert np.isfinite(bt.research_group_nav.loc[days[2] + pd.Timedelta(hours=15)]).all()  # Carry holdings/cash, never future marks.
+
+
+def test_research_status_scope_uses_valid_group_rows_and_first_entry(monkeypatch):
+    from betalens.factor.research import attach_research
+
+    days = pd.bdate_range('2024-01-02', periods=4)
+    prices = pd.DataFrame({'A': [100.] * 4, 'B': [100.] * 4, '990018.SH': [np.nan] * 4}, index=days)
+    status_queries = []
+
+    class ResearchFeed:
+        def __init__(self, table):
+            self.table = table
+
+        def query_daily_market(self, requested, start, end, metrics):
+            panel = prices.loc[start:end].reindex(columns=requested)
+            return {field: panel for field in metrics}
+
+        def query_trade_status_matrix(self, requested, dates, **kwargs):
+            status_queries.append((list(requested), list(pd.DatetimeIndex(dates))))
+            return pd.DataFrame(1, index=pd.DatetimeIndex(dates), columns=requested, dtype='Int8')
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr('betalens.datafeed.Datafeed', ResearchFeed)
+    bt = SimpleNamespace(end=days[-1] + pd.Timedelta(hours=15), trade_days=days,
+                         calculation_version='test', data_sources={'pit_policy': 'research'})
+    factors = pd.DataFrame({'signal_date': [days[0], days[2], days[0]],
+                            'code': ['A', 'B', '990018.SH'],
+                            'factor_value': [1., 2., np.nan],
+                            'group': [1., 1., np.nan]})
+    targets = days[[0, 2]] + pd.Timedelta(minutes=10)
+    schedule = pd.DataFrame({'valid': [True, True], 'signal_date': [days[0], days[2]],
+                             'target_ts': targets, 'forward_end_ts': [targets[1], pd.NaT],
+                             'reason': ['', '']})
+
+    attach_research(bt, factors, schedule, 1)
+
+    queried = {code: dates for codes, dates in status_queries for code in codes}
+    assert set(queried) == {'A', 'B'}
+    assert queried['A'] == list(days)
+    assert queried['B'] == list(days[2:])
+    assert not bt.research_group_executions.code.eq('990018.SH').any()
 
 
 def test_cached_input_availability_survives_memmap_roundtrip(tmp_path):
@@ -281,18 +420,20 @@ def test_attached_research_uses_full_factor_universe_despite_risk_exit(simulate,
     codes = list('ABCDEF')
     panel = bars({code: [100, 90 + i, 80 + i * 2, 90 + i * 2]
                   for i, code in enumerate(codes)})
+    panel['volume'] = 1.
     targets = pd.DataFrame({'A': [.9]}, index=pd.to_datetime(['2024-01-02']))
     bt = simulate(panel, targets, risk={'stop_loss': .08})
     assert bt.trade_cycles.iloc[0].status == 'closed'
     calls = []
     class ResearchFeed:
         def __init__(self, table):
-            assert table == 'market_daily_post_adjusted'
+            assert table in {'market_daily_post_adjusted', 'stock_suspension_intervals_versions'}
         def query_daily_market(self, requested, start, end, metrics):
             calls.extend(requested)
             data = panel.loc[panel.code.isin(requested)]
-            return data.melt(id_vars=['code', 'trade_date', 'available_at'], value_vars=metrics,
-                var_name='metric', value_name='value')
+            return {metric: data.pivot(index='trade_date', columns='code', values=metric) for metric in metrics}
+        def query_trade_status_matrix(self, requested, dates, **kwargs):
+            return pd.DataFrame(1, index=pd.DatetimeIndex(dates), columns=requested)
         def close(self):
             pass
     monkeypatch.setattr('betalens.datafeed.Datafeed', ResearchFeed)
@@ -344,3 +485,20 @@ def test_legacy_accounting_is_disclosed_and_excluded_from_net_statistics(tmp_pat
         assert {'评价口径', '诊断', '逐笔盈亏'} <= set(book.sheet_names)
         summary = pd.read_excel(book, sheet_name='指标汇总')
         assert '交易次数' in summary['指标'].tolist()
+
+
+def test_group_nav_deduplicates_members_and_excludes_quote_at_next_target():
+    days = pd.bdate_range('2024-01-02', periods=4)
+    close = pd.DataFrame({'A': [110., 120., 132., 144.], 'B': [80., 90., 110., 125.]}, index=days)
+    opening = pd.DataFrame({'A': [100., np.nan, 120., 140.], 'B': [np.nan, np.nan, 100., 120.]}, index=days)
+    schedule = pd.DataFrame({'valid': [True, True], 'signal_date': days[[0, 2]],
+                             'target_ts': days[[0, 2]] + pd.Timedelta(hours=9, minutes=30)})
+    factors = pd.DataFrame([(days[0], 1, 'B'), (days[0], 1, 'A'), (days[0], 1, 'A'),
+                            (days[0], 2, 'A'), (days[2], 1, 'B'), (days[2], 2, 'A')],
+                           columns=['signal_date', 'group', 'code'])
+
+    nav, coverage = ideal_group_nav(close, opening, factors, schedule, 2, metric='open')
+
+    np.testing.assert_allclose(nav['G2'], [1.10, 1.20, 1.32, 1.44])
+    np.testing.assert_allclose(nav['G1'], [1.05, 1.10, 1.21, 1.375])  # Missing B entry stays cash until superseded.
+    assert coverage.loc[coverage.group.eq(1), ['expected', 'valid']].values.tolist() == [[2, 2], [2, 2], [1, 1], [1, 1]]

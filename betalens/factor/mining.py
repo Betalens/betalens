@@ -558,35 +558,33 @@ def _fetch_daily_wides(metrics: Sequence[str], universe: Sequence[str], start: s
                                              metrics=list(dict.fromkeys(metrics)), filters=filters)
     finally:
         data.close()
-    if result.empty:
+    panel = next(iter(result.values()))
+    if panel.empty:
         _LOGGER.warning(
             "行情数据查询结果为空：数据表=%s，字段=%s，耗时=%s",
             table,
             ",".join(metrics),
             _elapsed(started),
         )
-        return {metric: pd.DataFrame() for metric in metrics}
-    from betalens.datafeed.daily import daily_wide
-    wides = {metric: daily_wide(result, metric) for metric in metrics}
+        return result
     _LOGGER.info(
-        "行情数据查询完成：数据表=%s，字段=%s，原始记录=%d行，宽表=%d行 x %d列，耗时=%s",
+        "行情数据查询完成：数据表=%s，字段=%s，宽表=%d行 x %d列，耗时=%s",
         table,
         ",".join(metrics),
-        len(result),
-        next(iter(wides.values())).shape[0],
-        next(iter(wides.values())).shape[1],
+        panel.shape[0],
+        panel.shape[1],
         _elapsed(started),
     )
-    return wides
+    return result
 
 
 def _fetch_daily_wide(metric: str, universe: Sequence[str], start: str, end: str, table: str, *, filters=None):
     return _fetch_daily_wides([metric], universe, start, end, table, filters=filters)[metric]
 
 
-def _align_daily_wides(wides: Mapping[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+def _align_daily_wides(wides: Mapping[str, pd.DataFrame], *, universe=None) -> dict[str, pd.DataFrame]:
     from .research import align_daily_wides
-    return align_daily_wides(wides)
+    return align_daily_wides(wides, universe=universe)
 
 
 def _fetch_industry_wide(scheme: dict, universe: Sequence[str], dates: Sequence[Any], index: pd.DatetimeIndex) -> pd.DataFrame:
@@ -743,6 +741,8 @@ def _cache_signature(
     performance: Mapping[str, Any],
     universe: Sequence[str],
     pit: Mapping[Any, set[str]] | None,
+    *,
+    source: Mapping[str, Any] | None = None,
 ) -> str:
     factor = spec.factor_spec
     cache_config = performance.get("cache", {}) or {}
@@ -757,7 +757,9 @@ def _cache_signature(
         if value is not None and str(value).strip()
     })
     payload = {
-        "schema": 8,
+        "schema": 9,
+        "backend": (source or {}).get("backend"),
+        "pit_policy": (source or {}).get("pit_policy"),
         "dataset_version": cache_config.get("dataset_version", "default"),
         "start": start,
         "end": end,
@@ -791,11 +793,15 @@ def _pit_from_frame(value: pd.DataFrame | None) -> dict[Any, set[str]] | None:
 
 
 def _slice_frame(value: pd.DataFrame | None, start: Any, end: Any) -> pd.DataFrame | None:
-    if value is None or value.empty:
+    if value is None:
         return value
     index = pd.DatetimeIndex(value.index).normalize()
     keep = (index >= pd.Timestamp(start).normalize()) & (index <= pd.Timestamp(end).normalize())
-    return value.loc[keep]
+    result = value.loc[keep]
+    if "availability_upper" in result.attrs:
+        from .research import panel_availability
+        result.attrs["availability_upper"] = panel_availability(result)
+    return result
 
 
 def _slice_data(data: MiningData, start: Any, end: Any) -> MiningData:
@@ -991,10 +997,13 @@ def _fetch_data(
         fetched = _fetch_daily_wides(metrics, universe, fetch_start, end,
             getattr(factor, "table_name", "market_daily_post_adjusted"), filters=getattr(factor, "query_filters", {}))
         raw = {name: fetched[metric].copy(deep=True) for name, metric in input_specs.items()}
-        raw = _align_daily_wides(raw)
+        raw = _align_daily_wides(raw, universe=universe)
         inputs = {name: _mask_pit(value, pit) if getattr(factor, "mask_inputs_by_pit", False) else value for name, value in raw.items()}
-        execution = fetched[execution_metric].copy(deep=True)
-        price = fetched["close"].copy(deep=True)
+        for name, metric in input_specs.items():
+            if not inputs[name].notna().to_numpy().any():
+                raise ValueError(f"行情输入无有效观测: {name} ({metric})")
+        execution = fetched[execution_metric].reindex(columns=universe)
+        price = fetched["close"].reindex(columns=universe)
         auxiliary = {"mktcap": fetched["circulating_market_value"].copy(deep=True)} if needs_mktcap else {}
         reference = next(iter(inputs.values()), price).index
         industry = {}
@@ -1042,11 +1051,18 @@ def _fetch_data(
                             input_contract=payload["metadata"]["input_contract"])
         _LOGGER.info("因子数据准备完成：来源=直接查询，耗时=%s", _elapsed(started))
         return loaded
+    from betalens.datafeed.config import load_subscription_config
     from betalens.factor.mining_cache import CacheRequest, MiningCache
+    try:
+        source = load_subscription_config()
+    except ValueError:
+        # In-memory adapters can prepare data without a database configuration.
+        # A real Datafeed still validates the configuration when it opens.
+        source = None
     cache = MiningCache.open_or_build(
         CacheRequest(
             cache_dir,
-            _cache_signature(spec, fetch_start, end, performance, universe, pit),
+            _cache_signature(spec, fetch_start, end, performance, universe, pit, source=source),
         ),
         builder=builder,
     )

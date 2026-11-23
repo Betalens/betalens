@@ -10,7 +10,7 @@ def local_time(value):
     return ts.tz_convert("Asia/Shanghai").tz_localize(None) if ts.tzinfo else ts
 
 
-def align_daily_wides(wides):
+def align_daily_wides(wides, *, universe=None):
     days = pd.DatetimeIndex(sorted({local_time(t).normalize() for w in wides.values()
                                    if w is not None for t in w.index}))
     output = {}
@@ -18,11 +18,28 @@ def align_daily_wides(wides):
         if wide is None:
             output[name] = wide
             continue
-        frame = wide.copy()
-        frame.index = pd.DatetimeIndex([local_time(t).normalize() for t in frame.index])
-        output[name] = frame.groupby(level=0).last().reindex(days)
+        index = pd.DatetimeIndex([local_time(t).normalize() for t in wide.index])
+        if index.has_duplicates or index.hasnans or wide.columns.has_duplicates:
+            raise ValueError(f"{name}: 行情面板含重复或无效的交易日/证券轴")
+        frame = wide.set_axis(index)
+        columns = sorted(set(universe)) if universe is not None else frame.columns
+        output[name] = frame.reindex(index=days, columns=columns)
         output[name].attrs = dict(wide.attrs)
+        if "availability_upper" in wide.attrs:
+            output[name].attrs["availability_upper"] = panel_availability(wide)
     return output
+
+
+def panel_availability(wide):
+    """Only dates that belong to this panel can affect a consumer's schedule."""
+    upper = wide.attrs.get("availability_upper", {})
+    if not upper:
+        return {}
+    index = pd.DatetimeIndex(wide.index)
+    if index.tz is not None:
+        index = index.tz_convert("Asia/Shanghai")
+    days = set(index.date)
+    return {day: at for day, at in upper.items() if local_time(day).date() in days}
 
 
 def build_rebalance_schedule(signal_dates, rebalance_dates, *, wides=None):
@@ -32,8 +49,8 @@ def build_rebalance_schedule(signal_dates, rebalance_dates, *, wides=None):
     for wide in (wides or {}).values():
         if wide is None:
             continue
-        availability.extend((pd.Timestamp(d).normalize(), local_time(t))
-                            for d, t in wide.attrs.get("availability_upper", {}).items())
+        availability.extend((local_time(d).normalize(), local_time(t))
+                            for d, t in panel_availability(wide).items())
     upper_by_day = {}
     for day, at in sorted(availability):
         upper_by_day[day] = max(upper_by_day.get(day, at), at)
@@ -142,84 +159,209 @@ def forward_return_matrix(prices, schedule, *, metric="close", price_time_map=No
 
 
 def ideal_group_nav(close_prices, execution_prices, factor_values, schedule, n_quantiles,
-                    *, metric="close", price_time_map=None):
-    """Equal entry weights drift within each original research period.
+                    *, metric="close", price_time_map=None, execution_context=None):
+    """Dated fractional group accounts; pending sales cannot fund earlier buys.
 
-    A missing required constituent price makes the group observation missing;
-    constituents are never reweighted to hide missing data.
+    ``execution_context`` supplies daily status/volume evidence and collects an
+    independent ledger. Pure-price calls remain explicitly quote-only.
     """
-    if n_quantiles < 1 or factor_values is None or factor_values.empty or schedule.empty or close_prices.empty:
-        return pd.DataFrame(), pd.DataFrame()
-    values = factor_values.copy()
-    for original, canonical in (("信号日", "signal_date"), ("股票代码", "code"), ("分组", "group")):
-        if original in values:
-            values[canonical] = values[original]
-    values["signal_date"] = pd.to_datetime(values.signal_date).map(lambda t: local_time(t).normalize())
-    values["group"] = pd.to_numeric(values["group"], errors="coerce")
-    if values["group"].min() == 0:
-        values["group"] += 1
-    days = pd.DatetimeIndex(close_prices.index).normalize()
-    close = close_prices.copy()
-    close.index = days + pd.Timedelta(hours=15)
-    execution_series = {code: _execution_series(execution_prices, code, metric, price_time_map)
-                        for code in values.code.astype(str).unique()}
-    navs, audit = {}, []
-    valid_schedule = schedule[schedule.valid].reset_index(drop=True)
-    for group in range(1, n_quantiles + 1):
-        curve = pd.Series(np.nan, index=close.index, dtype=float)
-        capital = 1.0
-        for i, row in valid_schedule.iterrows():
-            target = row.target_ts
-            end = valid_schedule.iloc[i + 1].target_ts if i + 1 < len(valid_schedule) else close.index[-1] + pd.Timedelta(microseconds=1)
-            codes = values.loc[(values.signal_date == row.signal_date) & (values["group"] == group), "code"].astype(str).drop_duplicates().tolist()
-            entries = {}
-            for code in codes:
-                available = execution_series[code]
-                available = available.loc[(available.index >= target) & (available.index < end)]
-                entries[code] = None if available.empty else (available.index[0], float(available.iloc[0]))
-            window = close.index[(close.index >= target) & (close.index < end)]
-            for ts in window:
-                ratios = []
-                for code in codes:
-                    entry = entries[code]
-                    if entry is None:
-                        ratios.append(np.nan)
-                    elif ts < entry[0]:
-                        ratios.append(1.0)
-                    else:
-                        mark = close.at[ts, code] if code in close else np.nan
-                        ratios.append(mark / entry[1])
-                valid = sum(pd.notna(ratios))
-                curve.loc[ts] = capital * (float(np.mean(ratios)) if codes else 1.0)
-                audit.append(dict(datetime=ts, group=group, expected=len(codes), valid=valid,
-                                  coverage=valid / len(codes) if codes else 1.0))
-            if i + 1 < len(valid_schedule):
-                exit_ratios = []
-                for code in codes:
-                    entry = entries[code]
-                    exit_series = execution_series[code]
-                    exit_series = exit_series.loc[exit_series.index >= end]
-                    exit_ratios.append(exit_series.iloc[0] / entry[1] if entry is not None and len(exit_series) else np.nan)
-                capital *= float(np.mean(exit_ratios)) if codes else 1.0
-        navs[f"G{group}"] = curve
-    result = pd.DataFrame(navs)
-    result.attrs["return_model"] = "ideal_equal_entry_weights_with_drift"
-    return result, pd.DataFrame(audit)
+    from .group_accounting import calculate_groups
+    return calculate_groups(close_prices, execution_prices, factor_values, schedule, n_quantiles,
+                            metric=metric, price_time_map=price_time_map,
+                            execution_context=execution_context)
 
 
-def attach_research(bt, factor_values, schedule, n_quantiles=0, *, metric="close", price_time_map=None):
+class _MarketInputs:
+    """Owned, unmasked panels from one explicit market request in the current run."""
+
+    def __init__(self, panels, identity, codes, start, end):
+        self.panels = {field: panel.copy() for field, panel in panels.items()}
+        self.identity, self.codes = identity, frozenset(codes)
+        self.start, self.end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
+
+
+def _capture_research_inputs(panels, *, table_name, codes, start, end, filters=None):
+    # attach_research's legacy query is unfiltered post-adjusted data. Filtered
+    # factor inputs cannot prove equivalent coverage, even when every value exists.
+    if table_name != 'market_daily_post_adjusted' or filters:
+        return None
+    useful = {field: panel for field, panel in panels.items() if field in {'open', 'close'}}
+    if not useful or any(panel.attrs.get('pit_policy') not in {'research', 'strict'} for panel in useful.values()):
+        return None
+    from types import SimpleNamespace
+    from betalens.datafeed.config import load_subscription_config
+    from betalens.datafeed.daily import _subscription_identity
+    config = load_subscription_config()
+    source = SimpleNamespace(sheet=table_name, backend=config['backend'], pit_policy=config['pit_policy'],
+                             _reader=SimpleNamespace(config=config))
+    if any(panel.attrs.get('pit_policy') != source.pit_policy for panel in useful.values()):
+        return None
+    return _MarketInputs(useful, _subscription_identity(source), codes, start, end)
+
+
+def capture_research_inputs(panels, *, table_name, codes, start, end, filters=None):
+    """Own an input snapshot for ``attach_research``; incompatible inputs return None."""
+    return _capture_research_inputs(panels, table_name=table_name, codes=codes,
+                                    start=start, end=end, filters=filters)
+
+
+def _research_prices(bt, codes, start, end, metric, market_inputs, *, include_volume=False):
     from betalens.datafeed import Datafeed
-    from betalens.datafeed.daily import daily_wide
-    code_col = "股票代码" if "股票代码" in factor_values else "code"
-    codes = factor_values[code_col].dropna().astype(str).unique().tolist()
-    db = Datafeed("market_daily_post_adjusted")
+    from betalens.datafeed.daily import _subscription_identity
+    start, end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
+    fields = list(dict.fromkeys([metric, 'close'] + (['volume'] if include_volume else [])))
+    blocks, pending = {field: [] for field in fields}, {}
+    audit = {field: dict(input_columns=0, execution_columns=0, queried_columns=0) for field in fields}
+    queried_codes = {field: set() for field in fields}
+    query_windows = []
+
+    def request(field, wanted, lo, hi, frames):
+        if wanted and lo <= hi:
+            pending.setdefault((tuple(wanted), lo, hi), []).append((field, frames))
+            queried_codes[field].update(wanted)
+
+    db = Datafeed('market_daily_post_adjusted')
     try:
-        raw = db.query_daily_market(codes, schedule.target_ts.min().date(), bt.end.date(), metrics=list(dict.fromkeys([metric, "close"])))
+        identity = _subscription_identity(db)
+        for field in fields:
+            wanted = list(codes)
+            if (identity is not None and isinstance(market_inputs, _MarketInputs)
+                    and market_inputs.identity == identity and market_inputs.start <= start
+                    and market_inputs.end >= end and field in market_inputs.panels):
+                matched = [code for code in wanted if code in market_inputs.codes]
+                if matched:
+                    panel = market_inputs.panels[field].loc[start:end].reindex(columns=matched)
+                    blocks[field].append([panel])
+                    audit[field]['input_columns'] = len(matched)
+                wanted = [code for code in wanted if code not in market_inputs.codes]
+            # Validated execution bars prove coverage for their exact request,
+            # including securities with no returned rows. Research can start
+            # before the first valid trade; query only the uncovered date edges.
+            coverage = getattr(bt, '_research_price_coverage', None)
+            bars = getattr(bt, 'market_bars', None)
+            if (wanted and identity is not None and getattr(bt, '_research_price_source', None) == identity
+                    and coverage and coverage[0] <= end and coverage[1] >= start
+                    and isinstance(bars, pd.DataFrame) and field in bars):
+                lo, hi = max(start, coverage[0]), min(end, coverage[1])
+                covered = set(coverage[2])
+                matched = [code for code in wanted if code in covered]
+                if matched:
+                    observed = bars.loc[bars.code.isin(matched) & bars.trade_date.between(lo, hi),
+                                        ['trade_date', 'code', field]]
+                    panel = observed.pivot(index='trade_date', columns='code', values=field)
+                    frames = [panel.reindex(columns=matched)]
+                    blocks[field].append(frames)
+                    audit[field]['execution_columns'] = len(matched)
+                    request(field, matched, start, lo - pd.Timedelta(days=1), frames)
+                    request(field, matched, hi + pd.Timedelta(days=1), end, frames)
+                wanted = [code for code in wanted if code not in covered]
+            if wanted:
+                frames = []
+                blocks[field].append(frames)
+                request(field, wanted, start, end, frames)
+        for (wanted, lo, hi), destinations in pending.items():
+            metrics = list(dict.fromkeys(field for field, _ in destinations))
+            queried = db.query_daily_market(list(wanted), lo.date(), hi.date(), metrics=metrics)
+            query_windows.append(dict(codes=len(wanted), start=str(lo.date()), end=str(hi.date()), metrics=metrics))
+            for field, frames in destinations:
+                frames.append(queried[field].reindex(columns=wanted))
     finally:
         db.close()
-    execution, close = daily_wide(raw, metric), daily_wide(raw, "close")
+    for field in fields:
+        audit[field]['queried_columns'] = len(queried_codes[field])
+    bt.research_price_reuse, bt.research_price_queries = audit, query_windows
+    # A block owns disjoint date intervals for one set of columns. Joining
+    # blocks never fills a missing price or chooses between overlapping values.
+    return {field: pd.concat([pd.concat(frames).sort_index() for frames in groups], axis=1)
+            .sort_index().reindex(columns=codes) if groups else
+            pd.DataFrame(columns=codes, index=pd.DatetimeIndex([]))
+            for field, groups in blocks.items()}
+
+
+def attach_research(bt, factor_values, schedule, n_quantiles=0, *, metric="close", price_time_map=None,
+                    market_inputs=None):
+    """Attach research outputs, optionally reusing an owned, unmasked input snapshot."""
+    code_col = "股票代码" if "股票代码" in factor_values else "code"
+    codes = factor_values[code_col].dropna().astype(str).unique().tolist()
+    status_codes, first_entry_dates = codes, None
+    if n_quantiles > 0:
+        from .group_accounting import execution_factor_rows
+        rows = execution_factor_rows(factor_values, schedule, n_quantiles)
+        status_codes = rows.code.drop_duplicates().tolist()
+        first_entry_dates = {
+            code: min(local_time(at).normalize() for at in targets)
+            for code, targets in rows.groupby("code", sort=False).target_ts
+        }
+    execution = close = pd.DataFrame(index=pd.DatetimeIndex([]), columns=codes, dtype=float)
+    if codes and not schedule.empty:
+        start, end = schedule.target_ts.min().date(), bt.end.date()
+        if start <= end:
+            raw = _research_prices(bt, codes, start, end, metric, market_inputs, include_volume=n_quantiles > 0 and hasattr(bt, "calculation_version"))
+            execution = raw[metric].reindex(columns=codes)
+            close = raw["close"].reindex(columns=codes)
+            if getattr(bt, "trade_days", None) is not None:
+                sessions = pd.DatetimeIndex(bt.trade_days).normalize().rename(close.index.name)
+                sessions = sessions[(sessions >= pd.Timestamp(start)) & (sessions <= pd.Timestamp(end))]
+                close = close.reindex(index=sessions)
+    context = (_research_execution_context(bt, status_codes, close.index, raw.get("volume"),
+                                           first_entry_dates=first_entry_dates)
+               if n_quantiles > 0 and not close.empty else None)
     bt.research_schedule = schedule.copy()
     bt.research_forward_returns = build_forward_returns(execution, schedule, metric=metric, price_time_map=price_time_map)
     bt.factor_values = annotate_factor_values(factor_values, schedule)
-    bt.research_group_nav, bt.research_group_coverage = ideal_group_nav(close, execution, factor_values, schedule, n_quantiles, metric=metric, price_time_map=price_time_map)
+    bt.research_group_nav, bt.research_group_coverage = ideal_group_nav(close, execution, factor_values, schedule, n_quantiles, metric=metric, price_time_map=price_time_map, execution_context=context)
+    if context is not None:
+        bt.research_group_accounting = context.audit["accounting"]
+        bt.research_group_executions = context.audit["executions"]
+        bt.research_group_policy = context.audit["policy"]
     return bt.factor_values
+
+
+def _research_execution_context(bt, codes, days, volume, *, first_entry_dates=None):
+    """Reuse execution evidence only from each security's first eligible entry."""
+    from .group_accounting import ResearchExecutionContext
+    context = ResearchExecutionContext(volume=volume, end_time=bt.end if hasattr(bt, "calculation_version") else None)
+    if not hasattr(bt, "calculation_version"):
+        return context  # Legacy, price-only consumers make no tradability claim.
+    days = pd.DatetimeIndex([local_time(day).normalize() for day in days])
+    starts = {
+        code: local_time(first_entry_dates[code]).normalize()
+        if first_entry_dates and code in first_entry_dates else (days[0] if len(days) else pd.NaT)
+        for code in codes
+    }
+    existing = getattr(bt, "_status_daily", None)
+    status = pd.DataFrame(pd.NA, index=days, columns=codes, dtype="Int8")
+    lifecycles = {}
+    if isinstance(existing, pd.DataFrame):
+        existing_days = pd.DatetimeIndex([local_time(day).normalize() for day in existing.index])
+        existing = existing.set_axis(existing_days)
+        shared_codes = status.columns.intersection(existing.columns)
+        for code in shared_codes:
+            eligible_days = days[days >= starts[code]]
+            shared_days = eligible_days.intersection(existing.index)
+            if len(shared_days):
+                status.loc[shared_days, code] = existing.loc[shared_days, code]
+        known_lifecycles = existing.attrs.get("suspension_lifecycle", {})
+        lifecycles.update({code: life for code, life in known_lifecycles.items() if code in status.columns})
+    pending = {}
+    for code in codes:
+        eligible_days = days[days >= starts[code]]
+        missing = tuple(eligible_days[status.loc[eligible_days, code].isna()])
+        if missing:
+            pending.setdefault(missing, []).append(code)
+    if pending:
+        from betalens.datafeed import Datafeed
+        db = Datafeed(getattr(bt, "trade_status_table", "stock_suspension_intervals_versions"))
+        try:
+            for missing, wanted in pending.items():
+                extra = db.query_trade_status_matrix(wanted, list(missing), granularity="day")
+                status.loc[list(missing), wanted] = extra.reindex(index=list(missing), columns=wanted)
+                extra_lifecycles = extra.attrs.get("suspension_lifecycle", {})
+                lifecycles.update({code: life for code, life in extra_lifecycles.items() if code in wanted})
+        finally:
+            db.close()
+    context.status, context.lifecycles = status, lifecycles
+    context.pit_policy = getattr(bt, "data_sources", {}).get("pit_policy", "research")
+    bt.research_status_reuse = dict(reused_columns=0 if existing is None else len(set(codes) & set(existing.columns)),
+                                   query_batches=len(pending), queried_columns=sum(map(len, pending.values())))
+    return context

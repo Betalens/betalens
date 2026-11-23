@@ -12,7 +12,7 @@ from betalens.factor import mining
 from betalens.factor.mining_cache import CacheRequest, MiningCache
 
 
-def prepared(monkeypatch, tmp_path, cached):
+def prepared(monkeypatch, tmp_path, cached, missing_field=None):
     import betalens.datafeed as datafeed
     days = pd.date_range('2025-01-01', periods=3)
     calls = {'market': [], 'industry': [], 'pit': [], 'status': []}
@@ -30,9 +30,15 @@ def prepared(monkeypatch, tmp_path, cached):
             return {day.date(): {'A'} if n < 2 else {'B'} for n, day in enumerate(days)}
         def query_daily_market(self, **kwargs):
             calls['market'].append(kwargs)
-            return pd.DataFrame([{'trade_date': day, 'code': code, 'metric': metric,
-                'value': float((n + 1) * 10 + (code == 'B')), 'available_at': day + pd.Timedelta(hours=15)}
-                for n, day in enumerate(days) for code in ['A', 'B'] for metric in kwargs['metrics']])
+            panels = {m: pd.DataFrame([[float((n + 1) * 10), float((n + 1) * 10 + 1)]
+                                       for n in range(len(days))], index=days, columns=['A', 'B'])
+                      for m in kwargs['metrics']}
+            for panel in panels.values():
+                panel.attrs['availability_upper'] = {day.date().isoformat():
+                    (day + pd.Timedelta(hours=15)).isoformat() for day in days}
+            if missing_field:
+                panels[missing_field].iloc[:, :] = np.nan
+            return panels
     monkeypatch.setattr(datafeed, 'Datafeed', Feed)
     monkeypatch.setattr(datafeed, 'get_absolute_trade_days', lambda *a, **k: list(days.date))
     def industry(scheme, universe, dates, index):
@@ -82,9 +88,38 @@ def test_cache_and_memory_have_identical_frames_and_metadata(monkeypatch, tmp_pa
     assert memory.input_contract == disk.input_contract
     sliced = mining._slice_data(disk, '2025-01-02', '2025-01-03')
     assert len(sliced.auxiliary_inputs['mktcap']) == 2
-    assert sliced.auxiliary_inputs['mktcap'].attrs == disk.auxiliary_inputs['mktcap'].attrs
+    assert set(sliced.auxiliary_inputs['mktcap'].attrs['availability_upper']) == {'2025-01-02', '2025-01-03'}
+    assert len(disk.auxiliary_inputs['mktcap'].attrs['availability_upper']) == 3
     sliced.pit[date(2025, 1, 2)].clear()
     assert disk.pit[date(2025, 1, 2)] == {'A'}
+
+
+def test_rolling_slice_only_uses_availability_from_its_input_rows():
+    from betalens.factor.research import build_rebalance_schedule
+    value = pd.DataFrame({'A': [1., 2., 3.]}, index=pd.to_datetime(['2024-01-02', '2024-02-01', '2024-02-02']))
+    value.attrs = {'pit_policy': 'strict', 'availability_upper': {
+        '2024-01-02': '2024-03-04T15:00:00', '2024-02-01': '2024-02-01T15:00:00',
+        '2024-02-02': '2024-02-05T09:00:00'}}
+    sliced = mining._slice_frame(value, '2024-02-01', '2024-02-02')
+    assert set(sliced.attrs['availability_upper']) == {'2024-02-01', '2024-02-02'}
+    assert sliced.attrs['pit_policy'] == 'strict'
+    # Direct slicing by a custom adapter can bring stale pandas attrs as well.
+    for panel in (sliced, value.iloc[1:]):
+        schedule = build_rebalance_schedule(panel.index, ['2024-02-02', '2024-02-05'], wides={'x': panel})
+        assert schedule.valid.tolist() == [True, False]
+
+
+def test_all_null_market_input_names_the_required_field(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match=r'o \(open\)'):
+        prepared(monkeypatch, tmp_path, False, missing_field='open')
+
+
+def test_cache_signature_separates_backend_and_pit_policy(monkeypatch, tmp_path):
+    _, spec, _ = prepared(monkeypatch, tmp_path, False)
+    args = spec, '2025-01-01', '2025-01-03', {}, ['A'], None
+    signatures = {mining._cache_signature(*args, source={'backend': backend, 'pit_policy': policy})
+                  for backend in ('postgres', 'clickhouse') for policy in ('research', 'strict')}
+    assert len(signatures) == 4
 
 
 def test_candidate_mutations_cannot_change_shared_data_or_price_roles(monkeypatch, tmp_path):

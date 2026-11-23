@@ -156,6 +156,9 @@ class BacktestBase:
             else:
                 self.end = self._explicit_end
             self.trade_days = pd.DatetimeIndex(db.query_backtest_calendar(self.start.normalize(), self.end.normalize())).normalize().sort_values().unique()
+            from betalens.datafeed.daily import _subscription_identity
+            self._research_price_source = _subscription_identity(db)
+            self._research_price_coverage = (self.start.normalize(), self.end.normalize(), tuple(self.codes))
         finally:
             db.close()
         self._markets = dict(zip(self.market_bars.code, self.market_bars.market)) if not self.market_bars.empty else {}
@@ -330,24 +333,48 @@ class BacktestBase:
 
     def _snapshot(self, ts, fresh_close):
         if ts >= ts.normalize() + self._clocks['close']:
-            for code in self._normal_quote_gaps.get(ts.normalize(), ()):
+            day = ts.normalize()
+            gaps = self._normal_quote_gaps.get(day, ())
+            status = self._status_daily
+            for code in gaps:
                 pending = self._pending.get(code)
                 exposed = self._values[code] != 0 or (pending is not None and pending['target_weight'] != 0
-                           and pending['target_ts'] <= ts.normalize() + self._clocks['close'])
+                           and pending['target_ts'] <= ts)
                 if exposed:
                     raise BacktestDataError('正常交易日缺少有效行情，不能寻找最近报价代替: '+code+' '+str(ts.normalize()))
+            if status is not None and day in status.index:
+                from .tradability import require_known_status
+                for code in status.columns[status.loc[day].isna()]:
+                    if self._values[code] != 0:
+                        require_known_status(self,code,day)
         equity = self._equity()
         if equity < 0:
             raise BacktestDataError(f"账户净资产为负: {ts}")
-        values = {**self._values, "cash": self._cash}
-        self._daily_values[ts] = values
-        self._daily_weights[ts] = {c: v / equity if equity else 0.0 for c, v in values.items()}
-        self._daily_pnls[ts] = {**self._pnl, "cash": 0.0}
-        self._daily_fees[ts] = {**self._fees, "cash": 0.0}
-        self._daily_prices[ts] = {**{c: self._marks[c] if self._marks[c] > 0 else np.nan for c in self.codes}, "cash": 1.0}
-        self._daily_raw[ts] = {**{c: self._raw_marks[c] if self._raw_marks[c] > 0 else np.nan for c in self.codes}, "cash": 1.0}
-        self._daily_positions[ts] = {**{c: self._values[c] / self._raw_marks[c] if self._raw_marks[c] > 0 else 0.0 for c in self.codes}, "cash": self._cash}
-        self._daily_units[ts] = {**{c: self._values[c] / self._marks[c] if self._marks[c] > 0 else 0.0 for c in self.codes}, "cash": self._cash}
+        i = self._snapshot_index.get_loc(ts)
+        panels = self._daily_panels
+        values = panels["daily_position_value"][i]
+        values[:-1] = np.fromiter(self._values.values(), dtype=np.float64, count=len(self.codes))
+        values[-1] = self._cash
+        if equity:
+            np.divide(values, equity, out=panels["daily_weight"][i])
+        else:
+            panels["daily_weight"][i].fill(0.0)
+        for name, amounts in (("daily_pnl", self._pnl), ("daily_fees", self._fees)):
+            row = panels[name][i]
+            row[:-1] = np.fromiter(amounts.values(), dtype=np.float64, count=len(self.codes))
+            row[-1] = 0.0
+        for price_name, position_name, marks in (
+            ("daily_price", "position_units", self._marks),
+            ("daily_raw_price", "position", self._raw_marks),
+        ):
+            price = panels[price_name][i]
+            price[:-1] = np.fromiter(marks.values(), dtype=np.float64, count=len(self.codes))
+            valid = price[:-1] > 0
+            position = panels[position_name][i]
+            position[:-1].fill(0.0)
+            np.divide(values[:-1], price[:-1], out=position[:-1], where=valid)
+            price[:-1][~valid] = np.nan
+            price[-1], position[-1] = 1.0, self._cash
         self._valuation_rows.extend(dict(datetime=ts, code=c, stale=c not in fresh_close,
                                          missing_risk_observation=self.risk_config.enabled and c not in fresh_close)
                                     for c in self.codes if self._values[c] != 0)
@@ -366,78 +393,105 @@ class BacktestBase:
         self._noop_targets = 0
         self._settlement_rows, self._valuation_rows = [], []
         self._rebalance_snapshots = {}
-        self._daily_values, self._daily_weights, self._daily_pnls = {}, {}, {}
-        self._daily_prices, self._daily_raw, self._daily_positions = {}, {}, {}
-        self._daily_units, self._daily_fees = {}, {}
         self.actual_datetime = pd.DataFrame(pd.NaT, index=self.weight.index, columns=self.codes)
-        events = defaultdict(lambda: dict(signals=[], quotes={}, snapshot=False))
+        signals = defaultdict(list)
         for ts, row in self.effective_target_weight.iterrows():
             if ts <= self.end:
-                events[ts]["signals"].append(row)
-        fields = ['code', 'trade_date', 'adjustment_factor'] + [key for m in self._metrics for key in (m, 'raw_' + m)]
-        clocks = {(pd.Timestamp(day), metric):pd.Timestamp(day)+self._clocks[metric]
-                  for day in self.market_bars.trade_date.unique() for metric in self._metrics} if not self.market_bars.empty else {}
-        for row in self.market_bars.reindex(columns=fields).itertuples(index=False,name=None):
-            code, day, factor = row[:3]
-            for i, metric in enumerate(self._metrics):
-                ts = clocks[day,metric]
-                adjusted, raw = row[3+2*i:5+2*i]
-                if self.start.normalize() <= ts <= self.end and pd.notna(adjusted):
-                    events[ts]["quotes"][(code,metric)] = (float(adjusted),float(raw),float(factor))
-        for day in self.trade_days:
-            ts = day + self._clocks["close"]
-            if ts <= self.end:
-                events[ts]["snapshot"] = True
-        if self.end not in events or not events[self.end]["snapshot"]:
-            events[self.end]["snapshot"] = True
-        for code, exit_at in self._delist_times.items():
-            events[exit_at]
-        for code, retired in self._delist_dates.items():
-            at = retired + self._clocks['close']
-            if self.start <= at <= self.end: events[at]['snapshot'] = True
-        for ts in sorted(events):
-            event = events[ts]
-            quotes = event["quotes"]
-            marks = {}
-            for (code, metric), quote in quotes.items():
-                if code not in marks or metric == "close":
-                    marks[code] = quote
-            for code, quote in marks.items():
-                self._mark(code, quote)
-            from .tradability import delisting_events
-            delisting_events(self, ts)
-            for row in event["signals"]:
-                signal_equity = self._equity()
-                for code in self.active_codes:
-                    if code in self._delist_closed or signal_equity == 0:
-                        continue
-                    if row[code] == 0 and self._values[code] == 0 and code not in self._pending and self._risk.accepts(code,ts):
-                        self._noop_targets += 1
-                        continue
-                    order = self._new_order(code, ts, row[code], self.metric, cash_weight=row["cash"])
-                    if not self._risk.accepts(code, ts):
-                        order["status"] = "risk_blocked"
-                        continue
-                    if code in self._pending:
-                        self._pending[code]["status"] = "superseded"
-                    self._pending[code] = order
-            self._process_orders(ts, quotes)
-            # A selected proxy price (e.g. high at 15:00) is distinct from close valuation.
-            fresh_close = {c: q for (c, m), q in quotes.items() if m == "close"}
-            for code, quote in fresh_close.items():
-                self._mark(code, quote)
-            if event["snapshot"]:
-                self._snapshot(ts, fresh_close)
-                for code, quote in fresh_close.items():
-                    risk_event = self._risk.observe(code, quote[0], ts)
-                    if risk_event:
-                        if code in self._pending:
-                            self._pending[code]["status"] = "risk_cancelled"
-                        self._pending[code] = self._new_order(code, ts, 0.0,
-                            self.risk_config.execution_metric, source="risk", event_id=risk_event["event_id"])
+                signals[ts].append(row)
+        snapshots = {day + self._clocks["close"] for day in self.trade_days
+                     if day + self._clocks["close"] <= self.end}
+        snapshots.add(self.end)
+        for retired in self._delist_dates.values():
+            at = retired + self._clocks["close"]
+            if self.start <= at <= self.end:
+                snapshots.add(at)
+        self._snapshot_index = pd.DatetimeIndex(sorted(snapshots), name="datetime")
+        self._daily_panels = {
+            name: np.empty((len(snapshots), len(self.codes) + 1), dtype=np.float64)
+            for name in ("daily_position_value", "daily_weight", "daily_pnl", "daily_fees",
+                         "daily_price", "daily_raw_price", "position", "position_units")
+        }
+        scheduled = defaultdict(list)
+        for ts in signals.keys() | snapshots | set(self._delist_times.values()):
+            scheduled[ts.normalize()].append(ts)
+
+        fields = ['code', 'adjustment_factor'] + [key for m in self._metrics for key in (m, 'raw_' + m)]
+        if self.market_bars.empty:
+            ranges = {}
+        else:
+            # Validation has already sorted the rows by trade date and code.
+            dates = pd.DatetimeIndex(self.market_bars.trade_date)
+            days = dates.unique()
+            starts = dates.searchsorted(days)
+            ends = [*starts[1:], len(dates)]
+            ranges = dict(zip(days, zip(starts, ends)))
+        for day in sorted(scheduled.keys() | ranges.keys()):
+            bounds = ranges.get(day)
+            if bounds is None:
+                quotes = {}
+            else:
+                lo, hi = bounds
+                rows = zip(*(self.market_bars[field].iloc[lo:hi] for field in fields))
+                quotes = self._quote_events_for_day(day, rows)
+            for ts in sorted(quotes.keys() | set(scheduled.get(day, ()))):
+                self._run_tick(ts, quotes.get(ts, {}), signals.get(ts, ()), ts in snapshots)
         self._finish()
         from .tradability import finish
         finish(self)
+
+    def _quote_events_for_day(self, day, rows):
+        start = self.start.normalize()
+        slots = [(2 + 2*i, metric, day + self._clocks[metric]) for i, metric in enumerate(self._metrics)]
+        slots = [(i, metric, ts) for i, metric, ts in slots if start <= ts <= self.end]
+        if not slots:
+            return {}
+        events = defaultdict(dict)
+        for row in rows:
+            code, factor = row[:2]
+            for i, metric, ts in slots:
+                adjusted, raw = row[i:i+2]
+                if pd.notna(adjusted):
+                    events[ts][(code, metric)] = (float(adjusted), float(raw), float(factor))
+        return events
+
+    def _run_tick(self, ts, quotes, signals, snapshot):
+        marks = {}
+        for (code, metric), quote in quotes.items():
+            if code not in marks or metric == "close":
+                marks[code] = quote
+        for code, quote in marks.items():
+            self._mark(code, quote)
+        from .tradability import delisting_events
+        delisting_events(self, ts)
+        for row in signals:
+            signal_equity = self._equity()
+            for code in self.active_codes:
+                if code in self._delist_closed or signal_equity == 0:
+                    continue
+                if row[code] == 0 and self._values[code] == 0 and code not in self._pending and self._risk.accepts(code,ts):
+                    self._noop_targets += 1
+                    continue
+                order = self._new_order(code, ts, row[code], self.metric, cash_weight=row["cash"])
+                if not self._risk.accepts(code, ts):
+                    order["status"] = "risk_blocked"
+                    continue
+                if code in self._pending:
+                    self._pending[code]["status"] = "superseded"
+                self._pending[code] = order
+        self._process_orders(ts, quotes)
+        # A selected proxy price (e.g. high at 15:00) is distinct from close valuation.
+        fresh_close = {c: q for (c, m), q in quotes.items() if m == "close"}
+        for code, quote in fresh_close.items():
+            self._mark(code, quote)
+        if snapshot:
+            self._snapshot(ts, fresh_close)
+            for code, quote in fresh_close.items():
+                risk_event = self._risk.observe(code, quote[0], ts)
+                if risk_event:
+                    if code in self._pending:
+                        self._pending[code]["status"] = "risk_cancelled"
+                    self._pending[code] = self._new_order(code, ts, 0.0,
+                        self.risk_config.execution_metric, source="risk", event_id=risk_event["event_id"])
 
     def _finish(self):
         columns = self.codes + ["cash"]
@@ -445,15 +499,10 @@ class BacktestBase:
             result = pd.DataFrame.from_dict(rows, orient="index").reindex(columns=columns)
             result.index = pd.DatetimeIndex(result.index, name="datetime")
             return result.sort_index().astype(float)
-        self.daily_position_value = frame(self._daily_values)
-        self.daily_weight = frame(self._daily_weights)
-        self.daily_pnl = frame(self._daily_pnls)
-        self.daily_fees = frame(self._daily_fees)
-        self.daily_price = frame(self._daily_prices)
-        self.daily_raw_price = frame(self._daily_raw)
-        self.position = frame(self._daily_positions)
+        for name, values in self._daily_panels.items():
+            setattr(self, name, pd.DataFrame(values, index=self._snapshot_index, columns=columns, copy=False))
+        del self._daily_panels
         self.equivalent_position = self.position.copy()
-        self.position_units = frame(self._daily_units)
         self.daily_amount = self.daily_position_value.sum(axis=1).rename("amount")
         self.daily_pnl_total = self.daily_pnl.sum(axis=1).rename("daily_pnl")
         self.daily_returns = self.daily_amount.pct_change(fill_method=None)
@@ -492,18 +541,14 @@ class BacktestBase:
     def dump_to_excel(self, filepath):
         attrs = ["weight", "effective_target_weight", "actual_weight", "daily_weight", "cost_price", "raw_cost_price", "actual_datetime", "cost_ret", "amount", "position", "position_units", "daily_price", "daily_raw_price", "daily_amount", "nav", "daily_returns", "daily_position_value", "daily_pnl", "daily_pnl_total", "daily_fees", "rebalance_log", "order_log", "risk_events", "synthetic_settlements", "valuation_audit", "price_audit", "trade_status", "trade_status_matrix", "execution_blocks", "delist_events", "valuation_adjustments"]
         metadata = {k: getattr(self, k) for k in ["symbol", "metric", "table_name", "initial_amount", "ftc", "ptc", "start", "end", "trades", "calculation_version"]}
-        attrs.extend(["trade_cycles", "research_schedule", "research_forward_returns", "research_group_nav", "research_group_coverage", "factor_values"])
+        attrs.extend(["trade_cycles", "research_schedule", "research_forward_returns", "research_group_nav", "research_group_coverage", "research_group_accounting", "research_group_executions", "factor_values"])
+        attrs.extend(["pit_validation", "neutralize_stats"])
+        if hasattr(self, 'research_group_policy'):
+            metadata['research_group_policy'] = json.dumps(self.research_group_policy, ensure_ascii=False)
         metadata.update(execution_policy=json.dumps(self.execution_policy, ensure_ascii=False),
                         risk=json.dumps(asdict(self.risk_config), ensure_ascii=False),
                         price_time_map=json.dumps(self.price_time_map, ensure_ascii=False),
                         data_sources=json.dumps(self.data_sources, ensure_ascii=False),
                         position_semantics="dividend-reinvested equivalent shares")
-        with pd.ExcelWriter(filepath, engine="openpyxl") as writer:
-            pd.DataFrame(metadata.items(), columns=["key", "value"]).to_excel(writer, sheet_name="meta", index=False)
-            for name in attrs:
-                value = getattr(self, name, None)
-                if isinstance(value, pd.Series):
-                    value = value.to_frame(name=name)
-                if isinstance(value, pd.DataFrame):
-                    value.to_excel(writer, sheet_name=name[:31], index=isinstance(value.index, pd.DatetimeIndex))
-        return str(filepath)
+        from .exports import write_dump
+        return write_dump(filepath, metadata, ((name, getattr(self, name, None)) for name in attrs))
