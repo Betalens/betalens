@@ -66,8 +66,16 @@ def rich_run(backtest):
                            pit_validation=None, neutralize_stats=None, profiling=None)
 
 
-def test_archive_result_matches_dashboard_without_market_access(tmp_path, bt, monkeypatch):
+@pytest.mark.parametrize("annotated", [False, True])
+def test_archive_result_matches_dashboard_without_market_access(tmp_path, bt, monkeypatch, annotated):
     run = rich_run(bt)
+    if annotated:
+        from betalens.factor.research import annotate_factor_values, build_rebalance_schedule
+
+        days = bt.daily_weight.index
+        run.factor_values = annotate_factor_values(
+            run.factor_values, build_rebalance_schedule(days, days + pd.Timedelta(days=1))
+        )
     with ExperimentStore(tmp_path) as store:
         factor = store.register_factor(key="f", name="共享展示", category="量价")
         cfg = config(); cfg["run"]["n_quantiles"] = 2
@@ -99,6 +107,31 @@ def test_archive_result_matches_dashboard_without_market_access(tmp_path, bt, mo
                 exported = client.get(f"/api/experiments/{identity}/result-download/{kind}")
                 assert exported.status_code == 200, exported.text[:200]
         assert shared._ARCHIVED_NAMES.get() is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_factor_profile_prefers_canonical_columns_when_aliases_coexist(reverse):
+    canonical = pd.DataFrame({
+        "signal_date": pd.to_datetime(["2025-01-02", "2025-01-03"]),
+        "code": ["000001.SZ", "000002.SZ"],
+        "factor_value": [1., 2.],
+        "group": [1, 2],
+    })
+    values = canonical.assign(**{
+        "信号日": pd.Timestamp("2024-01-01"),
+        "input_ts": pd.Timestamp("2024-02-01"),
+        "date": pd.Timestamp("2024-03-01"),
+        "datetime": pd.Timestamp("2024-04-01"),
+        "股票代码": "999999.SZ", "因子值": -999., "分组": 9,
+    })
+    if reverse:
+        values = values.iloc[:, ::-1]
+    original = values.copy(deep=True)
+    expected = shared.build_factor_profile_payload(canonical, "2025-01-02", "2025-01-02")
+    actual = shared.build_factor_profile_payload(values, "2025-01-02", "2025-01-02")
+    assert actual == expected
+    assert actual["summary"]["count"] == 1
+    pd.testing.assert_frame_equal(values, original)
 
 
 def test_history_pagination_and_metrics_only_result(tmp_path):

@@ -56,7 +56,8 @@ def execution_factor_rows(factor_values, schedule, n_quantiles):
 
     valid = codes.notna().to_numpy()
     valid &= codes.astype("string").str.strip().ne("").fillna(False).to_numpy()
-    valid &= groups.notna().to_numpy() & groups.ge(1).to_numpy() & groups.le(n_quantiles).to_numpy()
+    valid_groups = groups.ge(1) & groups.le(n_quantiles)
+    valid &= valid_groups.to_numpy(dtype=bool, na_value=False)
     valid &= dates.isin(targets)
     factor_column = next((name for name in ("因子值", "factor_value") if name in factor_values), None)
     if factor_column is not None:

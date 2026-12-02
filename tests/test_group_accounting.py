@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from betalens.factor.group_accounting import ResearchExecutionContext
+from betalens.factor.group_accounting import ResearchExecutionContext, execution_factor_rows
 from betalens.factor.research import ideal_group_nav
 
 
@@ -89,6 +89,19 @@ def test_invalid_factor_rows_do_not_enter_positions_or_require_status():
     ideal_group_nav(close, close, factors, schedule, 1, execution_context=context)
 
     assert context.audit["executions"].code.tolist() == ["A"]
+
+
+def test_nullable_group_labels_produce_boolean_selection_mask():
+    day = pd.Timestamp("2024-01-02")
+    schedule = pd.DataFrame(dict(valid=[True], signal_date=[day],
+                                 target_ts=[day + pd.Timedelta(minutes=10)]))
+    factors = pd.DataFrame({"signal_date": [day, day], "code": ["A", "B"],
+                            "group": pd.array([1, pd.NA], dtype="Int64")})
+
+    rows = execution_factor_rows(factors, schedule, 10)
+
+    assert rows.code.tolist() == ["A"]
+    assert rows.group.tolist() == [1]
 
 
 def test_quote_only_and_terminal_horizon_do_not_search_beyond_end():

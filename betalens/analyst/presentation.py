@@ -200,20 +200,20 @@ def _normalize_factor_values(factor_values: pd.DataFrame | None) -> pd.DataFrame
     if factor_values is None or factor_values.empty:
         return pd.DataFrame(columns=["signal_date", "date_key", "code", "factor_value", "group"])
 
-    df = factor_values.copy()
-    rename_map = {
-        "信号日": "signal_date",
-        "input_ts": "signal_date",
-        "date": "signal_date",
-        "datetime": "signal_date",
-        "股票代码": "code",
-        "code": "code",
-        "因子值": "factor_value",
-        "factor_value": "factor_value",
-        "分组": "group",
-        "group": "group",
+    aliases = {
+        "signal_date": ("signal_date", "信号日", "input_ts", "date", "datetime"),
+        "code": ("code", "股票代码"),
+        "factor_value": ("factor_value", "因子值"),
+        "group": ("group", "分组"),
     }
-    df = df.rename(columns={col: rename_map.get(str(col), str(col)) for col in df.columns})
+    # Annotated archives retain legacy columns alongside canonical fields.
+    # Select one source per field before renaming to avoid duplicate labels.
+    columns = {}
+    for target, names in aliases.items():
+        source = next((name for name in names if name in factor_values.columns), None)
+        if source is not None:
+            columns[source] = target
+    df = factor_values[list(columns)].rename(columns=columns).copy()
     required = {"signal_date", "code", "factor_value"}
     if not required.issubset(df.columns):
         return pd.DataFrame(columns=["signal_date", "date_key", "code", "factor_value", "group"])
