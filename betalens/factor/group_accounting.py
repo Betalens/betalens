@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 
-GROUP_VERSION = "group-v2-causal-cash-tranches"
+GROUP_VERSION = "group-v3-listing-pause-exit"
 
 
 @dataclass
@@ -28,6 +28,7 @@ class ResearchExecutionContext:
     pit_policy: str = "research"
     end_time: pd.Timestamp | None = None
     audit: dict = field(default_factory=dict)
+    open_prices: pd.DataFrame | None = None
 
 
 def execution_factor_rows(factor_values, schedule, n_quantiles):
@@ -141,6 +142,7 @@ def calculate_groups(close_prices, execution_prices, factor_values, schedule, n_
         return pd.Timedelta(value + ":00" if len(value) == 5 else value)
 
     execution_clock, close_clock = offset(clocks[metric]), offset(clocks["close"])
+    open_clock = offset(clocks['open'])
     close_times = days + close_clock
     end = context.end_time if context.end_time is not None else close_times[-1]
     valid_schedule = schedule.loc[schedule.valid].sort_values("target_ts")
@@ -150,6 +152,14 @@ def calculate_groups(close_prices, execution_prices, factor_values, schedule, n_
         if at in targets:
             raise ValueError("研究调仓时点重复")
         targets[at] = pd.Timestamp(row.signal_date).normalize()
+    from betalens.backtest.listing_pause import exit_triggers
+    listing_times = exit_triggers(
+        context.status.attrs.get('listing_pause_events', []) if context.status is not None else [],
+        codes, days, min(targets), end, open_clock)
+    listing_blocked = np.zeros(len(codes), dtype=bool)
+    open_frame = context.open_prices if context.open_prices is not None else (execution if metric == 'open' else None)
+    opens = _panel(open_frame, codes, 'open').reindex(days).to_numpy(dtype=float) if open_frame is not None else None
+    policy.update(listing_pause_exit='next_tradable_open', listing_pause_reentry='blocked_after_known_pause')
     status = None
     volume = None
     if context.status is not None:
@@ -215,7 +225,9 @@ def calculate_groups(close_prices, execution_prices, factor_values, schedule, n_
         target_by_day.setdefault(at.normalize(), []).append(at)
     for i, day in enumerate(days):
         day_close, day_execution = close_times[i], day + execution_clock
-        events = sorted(set(target_by_day.get(day, ())) | {day_close, day_execution})
+        events = sorted(set(target_by_day.get(day, ())) | {day_close, day_execution}
+                        | ({day + open_clock} if listing_times else set())
+                        | {at for at in listing_times.values() if at.normalize() == day})
         for at in events:
             if at > end:
                 continue
@@ -228,9 +240,43 @@ def calculate_groups(close_prices, execution_prices, factor_values, schedule, n_
                 for group in range(n_quantiles):
                     members = constituents.get((targets[at], group + 1), ())
                     desired[group, [positions[code] for code in members]] = True
+                for code, first in listing_times.items():
+                    if at >= first:
+                        desired[:, positions[code]] = False
                 allocate(cash)
             if not active:
                 continue
+            newly_blocked = [positions[code] for code, first in listing_times.items()
+                             if at >= first and not listing_blocked[positions[code]]]
+            if newly_blocked:
+                listing_blocked[newly_blocked] = True
+                desired[:, newly_blocked] = False
+                reserved[:, newly_blocked] = 0
+                pending_sell[:, newly_blocked] = units[:, newly_blocked] > 0
+                allocate(np.maximum(cash - reserved.sum(axis=1), 0))
+            if listing_times and at == day + open_clock:
+                exposed = listing_blocked & (units > 0).any(axis=0)
+                require_status(exposed, i)
+                eligible = exposed & ~closed
+                if status is not None:
+                    eligible &= status[i] == 1
+                if eligible.any() and opens is None:
+                    raise ValueError('暂停上市退出缺少真实开盘行情')
+                if opens is not None:
+                    prices = opens[i]
+                    if status is not None and (eligible & ~np.isfinite(volume[i])).any():
+                        raise ValueError('暂停上市退出缺少成交量证据')
+                    eligible &= np.isfinite(prices)
+                    if status is not None:
+                        eligible &= volume[i] > 0
+                    amounts = np.where(eligible, units, 0.)
+                    proceeds = np.sum(amounts * np.nan_to_num(prices), axis=1)
+                    record(at, amounts, prices, 'sell', 'listing_pause_exit')
+                    units -= amounts
+                    pending_sell[:, eligible] = False
+                    marks[eligible] = prices[eligible]
+                    cash += proceeds
+                    allocate(proceeds)
             if at == day_close:
                 prices = marks_today[i]
                 fresh = np.isfinite(prices)
@@ -269,7 +315,9 @@ def calculate_groups(close_prices, execution_prices, factor_values, schedule, n_
                     if (exposed & (status[i] == 1) & fresh & ~np.isfinite(volume[i])).any():
                         raise ValueError("分组回测正常交易日缺少成交量")
                     tradable &= (status[i] == 1) & (volume[i] > 0)
-                sold = np.where(pending_sell & tradable, units, 0.0)
+                # Listing-pause exits keep waiting for an observable opening;
+                # a close-only quote must not silently change their fill clock.
+                sold = np.where(pending_sell & tradable & ~listing_blocked, units, 0.0)
                 proceeds = np.sum(sold * np.nan_to_num(prices), axis=1)
                 record(at, sold, prices, "sell", "scheduled_or_delayed_exit")
                 units -= sold

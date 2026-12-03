@@ -12,6 +12,7 @@ def prepare(engine, feed_factory, error):
     engine._delist_closed=set()
     engine._normal_quote_gaps={};engine._market_gap_rows=[]
     engine._execution_volumes=None
+    engine._listing_pause_times={};engine._listing_pause_blocked=set();engine._listing_pause_rows=[]
     if not engine.check_trade_status or not engine.active_codes:return
     if 'volume' in engine.market_bars:
         engine._execution_volumes=engine.market_bars.pivot(index='trade_date',columns='code',values='volume')
@@ -46,6 +47,9 @@ def prepare(engine, feed_factory, error):
         target.index=engine.weight.index;engine.trade_status_matrix=target
         engine.trade_status=target.rename_axis(index='datetime',columns='code').stack(future_stack=True).rename('value').reset_index()
         engine.trade_status.attrs.update(status.attrs)
+        from .listing_pause import exit_triggers
+        engine._listing_pause_times = exit_triggers(status.attrs.get('listing_pause_events', []),
+            engine.active_codes, engine.trade_days, engine.start, engine.end, engine._clocks['open'])
         for code in engine.active_codes:
             life=lifecycles.get(code,{})
             if not life.get('delist_date'):continue
@@ -139,4 +143,8 @@ def finish(engine):
     engine.execution_policy.update(quote_gap_policy='raise_when_exposed',
                                    unexposed_quote_gap_count=len(engine._market_gap_rows),
                                    noop_target_count=getattr(engine,'_noop_targets',0))
+    engine.listing_pause_events=pd.DataFrame(engine._listing_pause_rows,
+        columns=['datetime','code','reason','execution_policy'])
+    engine.execution_policy.update(listing_pause_exit='next_tradable_open',
+                                   listing_pause_reentry='blocked_after_known_pause')
     engine.nav.attrs.update(execution_policy=engine.execution_policy)

@@ -8,9 +8,11 @@ import json
 import re
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.gzip import GZipMiddleware
+from betalens.analyst.chart_resources import ResourceCache, SourceRef, FileSource, archive_summary, encode, resource_response, source_table_page, build_resource
 
 from .models import ArchiveError, MissingArtifactError, json_value
 from .store import ExperimentStore
@@ -44,12 +46,6 @@ def _frame(value):
     return frame
 
 
-def _points(series):
-    if isinstance(series, pd.DataFrame):
-        series = series.iloc[:, 0] if len(series.columns) else pd.Series(dtype=float)
-    return [{"time": json_value(i), "value": json_value(v)} for i, v in series.items()]
-
-
 def _all_records(store, **filters):
     page = 1
     while True:
@@ -78,9 +74,14 @@ def create_app(path):
         with ExperimentStore(path, readonly=True) as store:
             app.state.store = store
             app.state.views = ArchiveViews(store)
-            yield
+            app.state.charts = ResourceCache()
+            try:
+                yield
+            finally:
+                app.state.charts.close()
 
     app = FastAPI(title="Betalens 实验档案", version="1.0.0", lifespan=lifespan)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     @app.exception_handler(KeyError)
     async def missing_record(request, exc):
@@ -137,58 +138,57 @@ def create_app(path):
     def experiment(request: Request, experiment_id: str):
         return request.app.state.store.get(experiment_id)
 
-    @app.get("/api/experiments/{experiment_id}/result")
-    def dashboard_result(request: Request, experiment_id: str, scope: str = "total"):
-        return request.app.state.views.get(experiment_id, scope).payload()
+    def chart_source(request, experiment_id, scope):
+        ref = SourceRef("archive", str(request.app.state.store.path), experiment_id, scope)
+        try:
+            source = FileSource(ref)
+        except ValueError as exc:
+            raise ArchiveError(str(exc)) from exc
+        return ref, source
 
-    @app.get("/api/experiments/{experiment_id}/profiling")
-    def dashboard_profile(request: Request, experiment_id: str, scope: str = "total", date_from: str | None = None, date_to: str | None = None):
-        return request.app.state.views.get(experiment_id, scope).profile(date_from, date_to)
+    @app.get("/api/experiments/{experiment_id}/summary")
+    def dashboard_summary(request: Request, experiment_id: str, scope: str = "total"):
+        _ref, source = chart_source(request, experiment_id, scope)
+        try:
+            return resource_response(encode(archive_summary(source)), request)
+        finally:
+            source.close()
 
-    @app.get("/api/experiments/{experiment_id}/result-table/{kind}")
+    @app.get("/api/experiments/{experiment_id}/charts/{chart_id}")
+    def dashboard_chart(request: Request, experiment_id: str, chart_id: str, scope: str = "total",
+                        date_from: str | None = None, date_to: str | None = None,
+                        width: int = Query(1200, ge=100, le=10000), page: int = Query(1, ge=1),
+                        size: int = Query(50, ge=1, le=500), date: str | None = None):
+        ref, source = chart_source(request, experiment_id, scope)
+        source.close()
+        try:
+            body = request.app.state.charts.get(ref, chart_id, date_from=date_from, date_to=date_to,
+                width=width, page=page, size=size, date=date)
+            return resource_response(body, request)
+        except RuntimeError as exc:
+            return JSONResponse(status_code=500, content={"detail": str(exc)})
+        except ValueError as exc:
+            raise ArchiveError(str(exc)) from exc
+
+    @app.get("/api/experiments/{experiment_id}/table/{kind}")
     def dashboard_table(request: Request, experiment_id: str, kind: str, scope: str = "total", page: int = 1,
                         size: int = 50, query: str = "", date_from: str | None = None, date_to: str | None = None):
         filters = {key[7:]: value for key, value in request.query_params.items() if key.startswith("filter.") and value}
-        return request.app.state.views.get(experiment_id, scope).table(kind, page=page, size=size,
-            query=query, filters=filters, date_from=date_from, date_to=date_to)
+        if page < 1 or not 1 <= size <= 500:
+            raise ArchiveError("Invalid table pagination")
+        _ref, source = chart_source(request, experiment_id, scope)
+        try:
+            return source_table_page(source, kind, page=page, size=size, query=query,
+                filters=filters, date_from=date_from, date_to=date_to)
+        except ValueError as exc:
+            raise ArchiveError(str(exc)) from exc
+        finally:
+            source.close()
 
-    @app.get("/api/experiments/{experiment_id}/result-download/{kind}")
+    @app.get("/api/experiments/{experiment_id}/download/{kind}")
     def dashboard_download(request: Request, experiment_id: str, kind: str, scope: str = "total"):
         body, media, suffix = request.app.state.views.get(experiment_id, scope).download(kind)
         return Response(body, media_type=media, headers={"Content-Disposition": f'attachment; filename="{experiment_id}_{kind}.{suffix}"'})
-
-    @app.get("/api/experiments/{experiment_id}/charts")
-    def charts(request: Request, experiment_id: str, scope: str = "total"):
-        store = request.app.state.store
-        doc = store.get(experiment_id)
-        prefix = "" if scope == "total" else f"scopes/{scope}/"
-        def read(name):
-            for candidate in (prefix + name, prefix + "analysis/" + name):
-                if candidate in doc["tables"]:
-                    return store.read_table(experiment_id, candidate)
-            return None
-        nav = read("nav")
-        if nav is None:
-            raise MissingArtifactError(f"No NAV captured for scope {scope!r}")
-        if isinstance(nav, pd.DataFrame):
-            nav = nav.iloc[:, 0]
-        returns = read("daily_returns")
-        if returns is None:
-            returns = nav.pct_change(fill_method=None).dropna()
-        monthly = returns.groupby(pd.to_datetime(returns.index).strftime("%Y-%m")).apply(lambda x: (1 + x).prod() - 1)
-        weight = read("daily_weight")
-        if weight is None:
-            weight = read("weight")
-        holdings = []
-        if weight is not None and not weight.empty:
-            last = weight.iloc[-1].dropna()
-            last = last.loc[last.abs().sort_values(ascending=False).index].head(20)
-            holdings = [{"code": str(k), "weight": json_value(v)} for k, v in last.items()]
-        metrics = doc["metadata"].get("scope_metrics", {}).get(scope, doc["metrics"])
-        return {"scope": scope, "metrics": metrics, "nav": _points(nav),
-                "drawdown": _points(nav / nav.cummax() - 1), "returns": _points(returns),
-                "monthly": _points(monthly), "holdings": holdings,
-                "metric_basis": "captured backtest" if doc["metadata"].get("scope_metrics") else "archived analysis"}
 
     @app.get("/api/experiments/{experiment_id}/table")
     def table(request: Request, experiment_id: str, name: str, page: int = Query(1, ge=1),
@@ -244,10 +244,18 @@ def create_app(path):
         for identity in identities:
             doc = request.app.state.store.get(identity)
             factor = request.app.state.store.get_factor(doc["factor_id"])
-            try:
-                chart = charts(request, identity, scope)
-            except MissingArtifactError:
-                chart = None
+            nav_body = None
+            if scope == "total" or scope in doc["metadata"].get("available_scopes", []):
+                _ref, source = chart_source(request, identity, scope)
+                try:
+                    nav_body = build_resource(source, "nav")
+                finally:
+                    source.close()
+            chart = None if nav_body is None or nav_body["state"] == "unavailable" else {
+                "scope": scope, "nav": [{"time": date, "value": value}
+                    for date, value in zip(nav_body["columns"]["date"], nav_body["columns"]["nav"])],
+                "metrics": doc.get("metadata", {}).get("scope_metrics", {}).get(scope, doc["metrics"]),
+                "metric_basis": "captured backtest" if doc.get("metadata", {}).get("scope_metrics") else "archived analysis"}
             result.append({"experiment": doc, "factor_name": factor["name"], "charts": chart})
         return result
 

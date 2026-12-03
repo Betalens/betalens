@@ -310,8 +310,9 @@ def test_http_readonly_filters_tables_downloads_and_compare(archive, bt):
         assert records["total"] == 1
         assert client.get("/api/experiments", params={"metrics": "[1]"}).status_code == 400
         assert client.get(f"/api/experiments/{second}/charts").status_code == 404
-        charts = client.get(f"/api/experiments/{first}/charts")
-        assert charts.status_code == 200 and len(charts.json()["nav"]) == len(bt.nav)
+        assert client.get(f"/api/experiments/{first}/charts").status_code == 404
+        from test_experiments_presentation import chart
+        assert len(chart(client, first, "nav")["columns"]["nav"]) == len(bt.nav)
         table = client.get(f"/api/experiments/{first}/table", params={"name": "daily_weight", "page": 2, "page_size": 3}).json()
         assert len(table["rows"]) == 3 and table["total"] == 8
         for fmt in ("csv", "parquet"):

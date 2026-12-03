@@ -1503,6 +1503,7 @@ def _call_fit(callback: Callable, data: MiningData, params: Mapping[str, Any], w
 
 
 def _evaluate_candidate(module: str, factor_id: str, params: Mapping[str, Any], stage: str, windows: Sequence[MiningWindow], data: MiningData, evaluation: Mapping[str, Any]) -> list[dict[str, Any]]:
+    from betalens.backtest import BacktestBase
     candidate_started = time.perf_counter()
     params = dict(params)
     spec = _import_spec(module, params, evaluation.get("_preprocessing"))
@@ -1755,7 +1756,7 @@ def _evaluate_candidate(module: str, factor_id: str, params: Mapping[str, Any], 
             if factor is not None:
                 if getattr(active_spec.factor_spec, "strategy_type", "cross_sectional") != "timing":
                     metrics.update(_rank_ic_metrics(active_rank_ic_observations, pairs))
-            row = {"factor_id": factor_id, "candidate_id": candidate, "stage": stage, "window_id": window.window_id, "window_start": window.start, "window_end": window.end, "params_json": params_json, **params, **metrics, "calculation_version": "backtest-v3-daily-suspension-delist", "evaluation_version": "actual-v1", "error": None}
+            row = {"factor_id": factor_id, "candidate_id": candidate, "stage": stage, "window_id": window.window_id, "window_start": window.start, "window_end": window.end, "params_json": params_json, **params, **metrics, "calculation_version": BacktestBase.calculation_version, "evaluation_version": "actual-v1", "error": None}
             if report_progress:
                 window_elapsed = time.perf_counter() - windows_started
                 eta = window_elapsed / position * (len(windows) - position)
@@ -1773,7 +1774,7 @@ def _evaluate_candidate(module: str, factor_id: str, params: Mapping[str, Any], 
                     _human_duration(eta),
                 )
         except Exception as exc:
-            row = {"factor_id": factor_id, "candidate_id": candidate, "stage": stage, "window_id": window.window_id, "window_start": window.start, "window_end": window.end, "params_json": params_json, **params, "calculation_version": "backtest-v3-daily-suspension-delist", "evaluation_version": "actual-v1", "error": f"{type(exc).__name__}: {exc}"}
+            row = {"factor_id": factor_id, "candidate_id": candidate, "stage": stage, "window_id": window.window_id, "window_start": window.start, "window_end": window.end, "params_json": params_json, **params, "calculation_version": BacktestBase.calculation_version, "evaluation_version": "actual-v1", "error": f"{type(exc).__name__}: {exc}"}
             _LOGGER.exception(
                 "%s候选 %s：第%d/%d个窗口计算失败，窗口方案=%s，错误=%s",
                 _stage_name(stage),

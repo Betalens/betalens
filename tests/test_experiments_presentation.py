@@ -2,6 +2,17 @@
 from types import SimpleNamespace
 
 import pandas as pd
+import time
+
+def chart(client, identity, name, **params):
+    for _ in range(200):
+        response = client.get(f"/api/experiments/{identity}/charts/{name}", params=params)
+        if response.status_code != 202:
+            assert response.status_code == 200, response.text
+            return response.json()
+        time.sleep(.03)
+    pytest.fail("chart did not finish")
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -90,21 +101,25 @@ def test_archive_result_matches_dashboard_without_market_access(tmp_path, bt, mo
             expected_metrics = shared.build_metrics(run.analyst, bt)
             expected_timing = shared.build_timing_payload(bt, run.factor_values)
         with TestClient(create_app(tmp_path)) as client:
-            response = client.get(f"/api/experiments/{identity}/result")
+            response = client.get(f"/api/experiments/{identity}/summary")
             assert response.status_code == 200, response.text
             payload = response.json()
             assert payload["metrics"] == expected_metrics
-            assert payload["charts"] == expected_charts
-            assert payload["timing"] == expected_timing
-            assert payload["tables"]["positions"]["total"] == len(expected_positions)
+            nav = chart(client, identity, "nav")
+            assert nav["columns"]["nav"] == [row["nav"] for row in expected_charts["nav"]]
+            group = chart(client, identity, "groupNav")
+            assert group["columns"]["G1"][-1] == expected_charts["groupNav"][-2]["cumulativeReturn"]
+            assert chart(client, identity, "profiling")["profile"] == expected_charts["profiling"]
+            timing = chart(client, identity, "timingNav")
+            assert timing["columns"]["nav"] == [row["nav"] for row in expected_timing["charts"]["navPrice"]]
             assert payload["availability"]["raw"]
-            page = client.get(f"/api/experiments/{identity}/result-table/positions", params={"page": 2, "size": 3}).json()
+            page = client.get(f"/api/experiments/{identity}/table/positions", params={"page": 2, "size": 3}).json()
             assert page["rows"] == expected_positions[3:6]
-            profile = client.get(f"/api/experiments/{identity}/profiling", params={"date_from": "2025-01-03", "date_to": "2025-01-05"}).json()
+            profile = chart(client, identity, "profiling", date_from="2025-01-03", date_to="2025-01-05")["profile"]
             assert profile["available"] and profile["summary"]["count"] == 3
-            assert client.get(f"/api/experiments/{identity}/result-table/positions", params={"date_from": "2025-01-03", "date_to": "2025-01-03"}).json()["total"] == 2
+            assert client.get(f"/api/experiments/{identity}/table/positions", params={"date_from": "2025-01-03", "date_to": "2025-01-03"}).json()["total"] == 2
             for kind in ("config", "dump", "report", "html"):
-                exported = client.get(f"/api/experiments/{identity}/result-download/{kind}")
+                exported = client.get(f"/api/experiments/{identity}/download/{kind}")
                 assert exported.status_code == 200, exported.text[:200]
         assert shared._ARCHIVED_NAMES.get() is None
 
@@ -143,11 +158,11 @@ def test_history_pagination_and_metrics_only_result(tmp_path):
             history = client.get(f"/api/factors/{factor}/history", params={"page_size": 2}).json()
             assert history["total"] == 3 and len(history["items"]) == 2
             assert history["items"][0]["id"] == identity
-            result = client.get(f"/api/experiments/{identity}/result")
+            result = client.get(f"/api/experiments/{identity}/summary")
             assert result.status_code == 200, result.text
             assert not result.json()["availability"]["raw"]
-            assert result.json()["charts"]["nav"] == []
-            assert client.post(f"/api/experiments/{identity}/result").status_code == 405
+            assert result.json()["chartCatalog"] == []
+            assert client.post(f"/api/experiments/{identity}/summary").status_code == 405
             assert client.get("/api/catalog", params={"metrics": '{"bogus":{"gte":1}}'}).status_code == 400
 
 
@@ -158,6 +173,6 @@ def test_scope_selection_does_not_mix_independent_windows(tmp_path):
         identity = store._save_snapshot(Snapshot(tables={"scopes/a/nav": pd.Series([1., 1.1], index=index),
             "scopes/b/nav": pd.Series([1., .9], index=index)}, metadata={"available_scopes": ["a", "b"]}), factor_id=factor)
         with TestClient(create_app(tmp_path)) as client:
-            assert client.get(f"/api/experiments/{identity}/result", params={"scope": "a"}).json()["charts"]["nav"][-1]["nav"] == 1.1
-            assert client.get(f"/api/experiments/{identity}/result", params={"scope": "b"}).json()["charts"]["nav"][-1]["nav"] == .9
-            assert client.get(f"/api/experiments/{identity}/result", params={"scope": "missing"}).status_code == 400
+            assert chart(client, identity, "nav", scope="a")["columns"]["nav"][-1] == 1.1
+            assert chart(client, identity, "nav", scope="b")["columns"]["nav"][-1] == .9
+            assert client.get(f"/api/experiments/{identity}/summary", params={"scope": "missing"}).status_code == 400

@@ -27,6 +27,18 @@ def test_whole_day_policy_and_listing_boundaries(events,expected):
     assert result.attrs['suspension_lifecycle']['430001.BJ']['delist_date']=='2024-01-02'
 
 
+def test_official_listing_pause_exit_metadata_respects_research_availability():
+    p=packet(('S',))
+    event=dict(code='000001.SZ',event_type='listing_paused',effective_from='2024-01-02',
+               research_available_from='2024-01-03T00:00:00+08:00',document_sha256='a'*64)
+    p['evidence']['listing_pause_events']=[event]
+    before=matrix_from_scopes([p],['000001.SZ'],['2024-01-02'])
+    assert before.attrs['listing_pause_events']==[]
+    event['research_available_from']='2024-01-02T00:00:00+08:00'
+    actual=matrix_from_scopes([p],['000001.SZ'],['2024-01-02'])
+    assert actual.attrs['listing_pause_events']==[event]
+
+
 def test_zero_revision_replaces_suspension_and_revoke_reveals_previous():
     old=packet(('S',));new=packet((),rid='r2',seq=2)
     assert matrix_from_scopes([old,new],['000001.SZ'],['2024-01-02']).iat[0,0]==1

@@ -977,7 +977,7 @@ def _timing_prediction_payload(
     return {"metrics": metric_values, "charts": charts}
 
 
-def build_timing_payload(bt: Any, factor_values: pd.DataFrame | None = None) -> dict[str, Any]:
+def build_timing_payload(bt: Any, factor_values: pd.DataFrame | None = None, *, include_prediction=True, include_forward=True) -> dict[str, Any]:
     payload = _empty_timing_payload()
     if bt is None:
         return payload
@@ -1013,7 +1013,7 @@ def build_timing_payload(bt: Any, factor_values: pd.DataFrame | None = None) -> 
     perf = _timing_performance_metrics(nav, returns, initial_nav)
     active = position.abs() > 1e-8 if not position.empty else pd.Series(dtype=bool)
     position_change_count = int((position.diff().abs() > 1e-8).sum()) if not position.empty else 0
-    prediction = _timing_prediction_payload(factor_values, nav, primary_code)
+    prediction = _timing_prediction_payload(factor_values if include_prediction else None, nav, primary_code)
 
     payload["metrics"] = [
         _metric("trade", "交易次数", trade["trade_count"]),
@@ -1061,7 +1061,7 @@ def build_timing_payload(bt: Any, factor_values: pd.DataFrame | None = None) -> 
             for row in segments
         ],
         "predictionScatter": prediction["charts"]["predictionScatter"],
-        "openForwardReturns": _timing_open_forward_returns(nav, position),
+        "openForwardReturns": _timing_open_forward_returns(nav, position) if include_forward else [],
     }
     payload["tables"] = {
         "tradeSegments": segments,
@@ -1224,40 +1224,32 @@ def iter_position_records(bt: Any):
     codes = sorted({str(c) for frame in frames for c in frame.columns})
     name_map = _name_map_for_codes(codes)
     dates = sorted({pd.Timestamp(idx) for frame in frames for idx in frame.index})
-    for dt in dates:
+    aligned = {key: frame.reindex(index=dates, columns=codes).to_numpy() if frame is not None else None
+               for key, frame in (("qty", position), ("value", position_value), ("pnl", daily_pnl), ("price", cost_price))}
+    def cell(key, i, j):
+        values = aligned[key]
+        value = values[i, j] if values is not None else None
+        return _clean_scalar(value)
+    totals = daily_amount.reindex(dates).to_numpy() if daily_amount is not None else None
+    pnl_totals = daily_pnl.sum(axis=1).reindex(dates).to_numpy() if daily_pnl is not None else None
+    for i, dt in enumerate(dates):
         date_key = dt.strftime("%Y-%m-%d")
-        total = None
-        if daily_amount is not None and dt in daily_amount.index:
-            total = float(daily_amount.loc[dt]) if pd.notna(daily_amount.loc[dt]) else None
-        pnl_total = None
-        if daily_pnl is not None and dt in daily_pnl.index:
-            pnl_total = float(daily_pnl.loc[dt].sum())
-        for code in codes:
-            qty = _lookup(position, dt, code)
-            if qty is not None and float(qty) == 0:
-                continue
-            value = _lookup(position_value, dt, code)
-            pnl = _lookup(daily_pnl, dt, code)
-            price = _lookup(cost_price, dt, code)
+        total = _clean_scalar(totals[i]) if totals is not None else None
+        pnl_total = _clean_scalar(pnl_totals[i]) if pnl_totals is not None else None
+        active = np.flatnonzero(aligned["qty"][i] != 0) if aligned["qty"] is not None else range(len(codes))
+        for j in active:
+            code = codes[j]
+            qty, value, pnl, price = (cell(key, i, j) for key in ("qty", "value", "pnl", "price"))
             yield {
-                    "date": date_key,
-                    "品种": _label_code(code, name_map),
-                    "代码": code,
-                    "多空": "现金" if code == "cash" else ("多" if (qty or 0) >= 0 else "空"),
-                    "数量": qty,
-                    "数量口径": "分红再投等效股数" if hasattr(bt, "equivalent_position") and code != "cash" else None,
-                    "可用数量": None if hasattr(bt, "equivalent_position") and code != "cash" else qty,
-                    "收盘价/结算价": price,
-                    "市值/价值": value,
-                    "盈亏/逐笔浮盈": pnl,
-                    "开仓均价": price,
-                    "持仓均价(期货)": None,
-                    "保证金": None,
-                    "当日盈亏": pnl,
-                    "今手数": None,
-                    "仓位占比": (value / total) if total not in (None, 0) and value is not None else None,
-                    "盈亏占比": (pnl / pnl_total) if pnl_total not in (None, 0) and pnl is not None else None,
-                }
+                "date": date_key, "品种": _label_code(code, name_map), "代码": code,
+                "多空": "现金" if code == "cash" else ("多" if (qty or 0) >= 0 else "空"), "数量": qty,
+                "数量口径": "分红再投等效股数" if hasattr(bt, "equivalent_position") and code != "cash" else None,
+                "可用数量": None if hasattr(bt, "equivalent_position") and code != "cash" else qty,
+                "收盘价/结算价": price, "市值/价值": value, "盈亏/逐笔浮盈": pnl, "开仓均价": price,
+                "持仓均价(期货)": None, "保证金": None, "当日盈亏": pnl, "今手数": None,
+                "仓位占比": value / total if total not in (None, 0) and value is not None else None,
+                "盈亏占比": pnl / pnl_total if pnl_total not in (None, 0) and pnl is not None else None,
+            }
 
 
 def _lookup(df: pd.DataFrame | None, dt: pd.Timestamp, code: str) -> float | None:

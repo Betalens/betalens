@@ -221,7 +221,7 @@ def matrix_from_scopes(scopes, codes, dates, policy='research'):
         codes=sorted({code for s in heads.values() for code in s['_market_evidence'][s['evidence']['universe_ref']]['securities'] if re.fullmatch(r'\d{6}\.(SH|SZ|BJ)',code)})
     codes=list(dict.fromkeys(codes));positions={c:i for i,c in enumerate(codes)}
     values=np.full((len(days),len(codes)),-128,dtype=np.int8)
-    universes={};versions=[];outside_events=[];outside_count=0
+    universes={};versions=[];outside_events=[];outside_count=0;listing_pauses={}
     for index,(day,at) in enumerate(zip(days,instants)):
         scope=heads.get(day)
         if not scope or not scope.get('complete') or not scope['evidence'].get('event_query_complete'):continue
@@ -263,6 +263,17 @@ def matrix_from_scopes(scopes, codes, dates, policy='research'):
                     if len(outside_events)<100:outside_events.append({'code':codes[column],'date':day,'reason':'event_outside_a_share_listing'})
                     continue
                 if row['suspend_type']=='S' and values[index,column]!=-128:values[index,column]=0
+        for event in evidence.get('listing_pause_events', []):
+            if event.get('code') not in positions:
+                continue
+            if event.get('event_type') != 'listing_paused' or not re.fullmatch(r'[a-f0-9]{64}', event.get('document_sha256', '')):
+                raise VersionConflictError('暂停上市公告观测凭证无效')
+            available = timestamp(event['research_available_from'])
+            if policy == 'research' and available <= at:
+                key = (event['code'], event['effective_from'], event['document_sha256'])
+                if key in listing_pauses and listing_pauses[key] != event:
+                    raise VersionConflictError('暂停上市公告观测版本冲突')
+                listing_pauses[key] = event
         versions.append((scope['revision_id'],scope['_manifest_hash']))
     result=pd.DataFrame({code:pd.arrays.IntegerArray(values[:,j].copy(),values[:,j]==-128) for j,code in enumerate(codes)},
                         index=pd.DatetimeIndex([local_time(v) for v in instants],name='datetime'))
@@ -270,6 +281,7 @@ def matrix_from_scopes(scopes, codes, dates, policy='research'):
                         suspension_lifecycle=lifecycles,granularity='day',suspension_policy='any_suspension',calendar_basis={'BSE':'reference_SSE'},
                         identity_exclusions=sorted({code for scope in heads.values() for code in scope['_market_evidence'][scope['evidence']['universe_ref']].get('unresolved_source_codes',{})}))
     result.attrs.update(listing_event_exclusion_count=outside_count,listing_event_exclusions=outside_events)
+    result.attrs['listing_pause_events'] = list(listing_pauses.values())
     return result
 
 

@@ -16,7 +16,7 @@ BACKTEST_TABLES = (
     "daily_amount", "nav", "daily_returns", "daily_position_value", "daily_pnl",
     "daily_pnl_total", "daily_fees", "rebalance_log", "order_log", "risk_events",
     "synthetic_settlements", "valuation_audit", "price_audit", "trade_status",
-    "execution_blocks", "delist_events", "valuation_adjustments",
+    "execution_blocks", "delist_events", "listing_pause_events", "valuation_adjustments",
     "trade_status_matrix", "trade_cycles", "research_schedule", "research_forward_returns",
     "research_group_nav", "research_group_coverage", "research_group_accounting", "research_group_executions", "factor_values",
 )

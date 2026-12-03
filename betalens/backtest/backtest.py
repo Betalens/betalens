@@ -67,7 +67,7 @@ class BacktestBase:
     reinvested share count, not a broker share ledger.
     """
 
-    calculation_version = "backtest-v3-daily-suspension-delist"
+    calculation_version = "backtest-v3.1-listing-pause-exit"
 
     def __init__(self, weight, symbol, amount, ftc=0.0, ptc=0.0, verbose=True,
                  metric="close", table_name="market_daily_post_adjusted",
@@ -118,7 +118,7 @@ class BacktestBase:
             except ValueError as exc:
                 raise BacktestDataError("无效价格时点: " + clock) from exc
             self._clocks[name] = pd.Timedelta(hours=parsed.hour, minutes=parsed.minute, seconds=parsed.second)
-        self._metrics = list(dict.fromkeys([metric, "close"] + ([self.risk_config.execution_metric] if self.risk_config.enabled else [])))
+        self._metrics = list(dict.fromkeys([metric, "close"] + (["open"] if check_trade_status else []) + ([self.risk_config.execution_metric] if self.risk_config.enabled else [])))
         if any(m not in self._clocks for m in self._metrics):
             raise BacktestDataError("未定义价格字段时点；请在 price_time_map 中显式配置")
         self.start = self.weight.index[0]
@@ -317,7 +317,7 @@ class BacktestBase:
             if q or fraction:
                 self._execute(code, *eligible[code], q, fraction, ts)
         for code, (order, _) in eligible.items():
-            if order["source"] == "risk" and abs(self._values[code]) > 1e-7:
+            if order["source"] in {"risk", "listing_pause"} and abs(self._values[code]) > 1e-7:
                 continue
             self._pending.pop(code, None)
             order["status"] = "applied" if order["execution_ts"] is not None else "no_trade"
@@ -412,7 +412,7 @@ class BacktestBase:
                          "daily_price", "daily_raw_price", "position", "position_units")
         }
         scheduled = defaultdict(list)
-        for ts in signals.keys() | snapshots | set(self._delist_times.values()):
+        for ts in signals.keys() | snapshots | set(self._delist_times.values()) | set(self._listing_pause_times.values()):
             scheduled[ts.normalize()].append(ts)
 
         fields = ['code', 'adjustment_factor'] + [key for m in self._metrics for key in (m, 'raw_' + m)]
@@ -463,10 +463,12 @@ class BacktestBase:
             self._mark(code, quote)
         from .tradability import delisting_events
         delisting_events(self, ts)
+        from .listing_pause import trigger as listing_pause_trigger
+        listing_pause_trigger(self, ts)
         for row in signals:
             signal_equity = self._equity()
             for code in self.active_codes:
-                if code in self._delist_closed or signal_equity == 0:
+                if code in self._delist_closed or code in self._listing_pause_blocked or signal_equity == 0:
                     continue
                 if row[code] == 0 and self._values[code] == 0 and code not in self._pending and self._risk.accepts(code,ts):
                     self._noop_targets += 1
@@ -486,6 +488,8 @@ class BacktestBase:
         if snapshot:
             self._snapshot(ts, fresh_close)
             for code, quote in fresh_close.items():
+                if code in self._listing_pause_blocked:
+                    continue
                 risk_event = self._risk.observe(code, quote[0], ts)
                 if risk_event:
                     if code in self._pending:
@@ -539,7 +543,7 @@ class BacktestBase:
         self.trade_cycles = build_trade_cycles(self.rebalance_log, self.synthetic_settlements, self.daily_position_value, self.daily_amount.index)
 
     def dump_to_excel(self, filepath):
-        attrs = ["weight", "effective_target_weight", "actual_weight", "daily_weight", "cost_price", "raw_cost_price", "actual_datetime", "cost_ret", "amount", "position", "position_units", "daily_price", "daily_raw_price", "daily_amount", "nav", "daily_returns", "daily_position_value", "daily_pnl", "daily_pnl_total", "daily_fees", "rebalance_log", "order_log", "risk_events", "synthetic_settlements", "valuation_audit", "price_audit", "trade_status", "trade_status_matrix", "execution_blocks", "delist_events", "valuation_adjustments"]
+        attrs = ["weight", "effective_target_weight", "actual_weight", "daily_weight", "cost_price", "raw_cost_price", "actual_datetime", "cost_ret", "amount", "position", "position_units", "daily_price", "daily_raw_price", "daily_amount", "nav", "daily_returns", "daily_position_value", "daily_pnl", "daily_pnl_total", "daily_fees", "rebalance_log", "order_log", "risk_events", "synthetic_settlements", "valuation_audit", "price_audit", "trade_status", "trade_status_matrix", "execution_blocks", "delist_events", "listing_pause_events", "valuation_adjustments"]
         metadata = {k: getattr(self, k) for k in ["symbol", "metric", "table_name", "initial_amount", "ftc", "ptc", "start", "end", "trades", "calculation_version"]}
         attrs.extend(["trade_cycles", "research_schedule", "research_forward_returns", "research_group_nav", "research_group_coverage", "research_group_accounting", "research_group_executions", "factor_values"])
         attrs.extend(["pit_validation", "neutralize_stats"])

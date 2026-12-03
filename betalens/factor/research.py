@@ -209,7 +209,7 @@ def _research_prices(bt, codes, start, end, metric, market_inputs, *, include_vo
     from betalens.datafeed import Datafeed
     from betalens.datafeed.daily import _subscription_identity
     start, end = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
-    fields = list(dict.fromkeys([metric, 'close'] + (['volume'] if include_volume else [])))
+    fields = list(dict.fromkeys([metric, 'close'] + (['volume', 'open'] if include_volume else [])))
     blocks, pending = {field: [] for field in fields}, {}
     audit = {field: dict(input_columns=0, execution_columns=0, queried_columns=0) for field in fields}
     queried_codes = {field: set() for field in fields}
@@ -306,6 +306,8 @@ def attach_research(bt, factor_values, schedule, n_quantiles=0, *, metric="close
     context = (_research_execution_context(bt, status_codes, close.index, raw.get("volume"),
                                            first_entry_dates=first_entry_dates)
                if n_quantiles > 0 and not close.empty else None)
+    if context is not None:
+        context.open_prices = raw.get('open')
     bt.research_schedule = schedule.copy()
     bt.research_forward_returns = build_forward_returns(execution, schedule, metric=metric, price_time_map=price_time_map)
     bt.factor_values = annotate_factor_values(factor_values, schedule)
@@ -332,7 +334,14 @@ def _research_execution_context(bt, codes, days, volume, *, first_entry_dates=No
     existing = getattr(bt, "_status_daily", None)
     status = pd.DataFrame(pd.NA, index=days, columns=codes, dtype="Int8")
     lifecycles = {}
+    listing_pauses = {}
+    def collect_pauses(frame):
+        from betalens.datafeed.contracts import digest
+        for event in frame.attrs.get('listing_pause_events', []):
+            if event.get('code') in codes:
+                listing_pauses[digest(event)] = event
     if isinstance(existing, pd.DataFrame):
+        collect_pauses(existing)
         existing_days = pd.DatetimeIndex([local_time(day).normalize() for day in existing.index])
         existing = existing.set_axis(existing_days)
         shared_codes = status.columns.intersection(existing.columns)
@@ -355,11 +364,13 @@ def _research_execution_context(bt, codes, days, volume, *, first_entry_dates=No
         try:
             for missing, wanted in pending.items():
                 extra = db.query_trade_status_matrix(wanted, list(missing), granularity="day")
+                collect_pauses(extra)
                 status.loc[list(missing), wanted] = extra.reindex(index=list(missing), columns=wanted)
                 extra_lifecycles = extra.attrs.get("suspension_lifecycle", {})
                 lifecycles.update({code: life for code, life in extra_lifecycles.items() if code in wanted})
         finally:
             db.close()
+    status.attrs['listing_pause_events'] = list(listing_pauses.values())
     context.status, context.lifecycles = status, lifecycles
     context.pit_policy = getattr(bt, "data_sources", {}).get("pit_policy", "research")
     bt.research_status_reuse = dict(reused_columns=0 if existing is None else len(set(codes) & set(existing.columns)),
