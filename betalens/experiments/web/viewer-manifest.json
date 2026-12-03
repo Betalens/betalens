@@ -1,11 +1,11 @@
 {
   "format": 1,
   "source_repository": "https://github.com/Janiszzz/betalens-dashboard",
-  "source_commit": "c09393af49e30db4a5e19d19644a474a00949c9d",
+  "source_commit": "6fd61001f9743181993fb2d308a68d9aae3f8952",
   "files": {
-    "assets/EChart-C9pZNtbb.js": "d00bef9f0857deb372fea8d9586b6db20132150bdf5d55289c4c0b4debb7c58a",
-    "assets/index-C09beBVT.js": "3210a018da05976d1d693fdabdf1251a515f9905bde07c0e88c3bd152eebfdf2",
+    "assets/EChart-B9GWwILm.js": "0f82083c59df2b6840d96059e463dffbc62094414fd0f1216069624e14866150",
     "assets/index-CDOL701c.css": "4a9cebcba401a2887900e5b62da2426d90ef51f86310001dd1fd27ec0ade0f93",
-    "index.html": "bd4d3aa590a329f9b219edad18787add0a13e3d9edd96ccf70e1dd052cdd6809"
+    "assets/index-RWikCoD8.js": "e983d9e5ea9820f17a01c2464af01ec5fe83846b3010a54305b6fdc0376646d8",
+    "index.html": "91eff0d72ec688ebc9209ab36368852cfd485471b7741975a431b1d615152f7f"
   }
 }
