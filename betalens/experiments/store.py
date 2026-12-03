@@ -68,6 +68,55 @@ def _metric_match(actual, rule):
     return True
 
 
+def query_documents(documents, *, factor=None, factor_id=None, batch_id=None, kind=None, parameters=None,
+                    config=None, metrics=None, tags=(), has_raw=None, start=None, end=None, search="",
+                    page=1, page_size=50, sort_by="created_at", descending=True):
+    if page < 1 or not 1 <= page_size <= 1000:
+        raise ArchiveError("page must be >= 1 and page_size must be between 1 and 1000")
+    root_id = (factor["parent_id"] or factor["id"]) if factor else None
+    locks = factor["locks"] if factor else {}
+    found = []
+    for doc in documents:
+        if root_id and doc["factor_id"] != root_id:
+            continue
+        if batch_id and doc["batch_id"] != batch_id or kind and doc["kind"] != kind:
+            continue
+        if has_raw is not None and doc["has_raw"] != has_raw:
+            continue
+        if start and doc["created_at"] < start or end and doc["created_at"] > end:
+            continue
+        if not set(tags).issubset(doc["tags"]) or not matches(doc["parameters"], parameters or {}):
+            continue
+        if not matches({**doc["config"], "parameters": doc["parameters"]}, locks) or not matches(doc["config"], config or {}):
+            continue
+        if not all(_metric_match(doc["metrics"].get(k), rule) for k, rule in (metrics or {}).items()):
+            continue
+        if search.casefold() not in dumps({k: doc[k] for k in ("id", "parameters", "metadata", "tags")}).decode().casefold():
+            continue
+        found.append(doc)
+    if sort_by in {"created_at", "run_at"}:
+        from .index import run_time
+        found.sort(key=lambda doc: (run_time(doc)[0] if sort_by == "run_at" else doc["created_at"], doc["id"]), reverse=descending)
+    else:
+        valid = [doc for doc in found if isinstance(doc["metrics"].get(sort_by), (float, int))]
+        invalid = [doc for doc in found if not isinstance(doc["metrics"].get(sort_by), (float, int))]
+        def score(doc):
+            value = doc["metrics"][sort_by]
+            if sort_by == "objective" and doc["metadata"].get("objective", {}).get("direction") == "minimize":
+                value = -value
+            return value
+        valid.sort(key=score, reverse=descending)
+        found = valid + invalid
+    offset = (page - 1) * page_size
+    return dict(items=found[offset:offset + page_size], total=len(found), page=page, page_size=page_size)
+
+
+def _journal(txn, dbs, *entries):
+    key = f"sql:{txn.id():020d}".encode()
+    previous = loads(txn.get(key, db=dbs["indexes"])) or []
+    txn.put(key, dumps(previous + list(entries)), db=dbs["indexes"])
+
+
 class ExperimentStore:
     """A local archive. ``query`` returns ``items/total/page/page_size``.
 
@@ -171,6 +220,7 @@ class ExperimentStore:
             record.update(id=uuid.uuid4().hex, created_at=now())
             txn.put(record["id"].encode(), dumps(record), db=dbs["factors"])
             txn.put(alias, record["id"].encode(), db=dbs["aliases"])
+            _journal(txn, dbs, ("factors", record["id"]))
         return record["id"]
 
     def get_factor(self, factor_id):
@@ -212,6 +262,7 @@ class ExperimentStore:
                 raise KeyError(factor_id)
             record.update({k: str(v) for k, v in changes.items()})
             txn.put(str(factor_id).encode(), dumps(record), db=dbs["factors"])
+            _journal(txn, dbs, ("factors", str(factor_id)))
         return record
 
     def save_backtest(self, bt, *, analyst=None, **context):
@@ -299,10 +350,12 @@ class ExperimentStore:
                             raise ConflictError(f"Source or batch parameter group {source_id!r} already contains different data; declare distinct effective parameters for independent runs")
                         if identity:
                             txn.put(identity.encode(), dumps(previous), db=dbs["sources"])
+                            _journal(txn, dbs)
                         return previous["id"]
                 if batch_id and txn.get(str(batch_id).encode(), db=dbs["batches"]) is None:
                     raise ArchiveError(f"Unknown batch: {batch_id}")
                 txn.put(experiment_id.encode(), dumps(doc), db=dbs["records"])
+                _journal(txn, dbs, ("records", experiment_id), *([("batches", batch_id)] if batch_id else []))
                 for name, blocks in encoded.items():
                     for index, block in enumerate(blocks):
                         txn.put(self._artifact_key(experiment_id, name, index), block, db=dbs["artifacts"])
@@ -379,20 +432,7 @@ class ExperimentStore:
                 if search.casefold() not in dumps({k: doc[k] for k in ("id", "parameters", "metadata", "tags")}).decode().casefold():
                     continue
                 found.append(doc)
-        if sort_by == "created_at":
-            found.sort(key=lambda doc: (doc["created_at"], doc["id"]), reverse=descending)
-        else:
-            valid = [doc for doc in found if isinstance(doc["metrics"].get(sort_by), (float, int))]
-            invalid = [doc for doc in found if not isinstance(doc["metrics"].get(sort_by), (float, int))]
-            def score(doc):
-                value = doc["metrics"][sort_by]
-                if sort_by == "objective" and doc["metadata"].get("objective", {}).get("direction") == "minimize":
-                    value = -value
-                return value
-            valid.sort(key=score, reverse=descending)
-            found = valid + invalid
-        offset = (page - 1) * page_size
-        return dict(items=found[offset:offset + page_size], total=len(found), page=page, page_size=page_size)
+        return query_documents(found, page=page, page_size=page_size, sort_by=sort_by, descending=descending)
 
     def read_table(self, experiment_id, name, *, offset=0, limit=None, columns=None, start=None, end=None):
         if offset < 0 or limit is not None and limit < 0:
@@ -475,6 +515,7 @@ class ExperimentStore:
             if not existing:
                 txn.put(batch_id.encode(), dumps(dict(id=batch_id, source_id=source_id, kind=kind,
                     metadata=metadata or {}, created_at=now(), status="saving", experiment_ids=[], failures=[])), db=dbs["batches"])
+            _journal(txn, dbs, ("batches", batch_id))
         return batch_id
 
     def _finish_batch(self, batch_id, failures):
@@ -483,6 +524,7 @@ class ExperimentStore:
             batch = loads(txn.get(batch_id.encode(), db=dbs["batches"]))
             batch.update(failures=failures, finished_at=now(), status=("partial" if batch["experiment_ids"] else "failed") if failures else "complete")
             txn.put(batch_id.encode(), dumps(batch), db=dbs["batches"])
+            _journal(txn, dbs, ("batches", batch_id))
         return batch
 
     def batches(self):

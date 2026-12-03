@@ -48,6 +48,7 @@ def test_selected_capture_preserves_actual_window_paths(monkeypatch, mode):
             daily_position_value=values, rebalance_log=logs, synthetic_settlements=pd.DataFrame(),
             risk_events=pd.DataFrame(), initial_amount=100_000)
     import betalens.backtest
+    engine.calculation_version = "test"
     monkeypatch.setattr(betalens.backtest, "BacktestBase", engine)
     captured = mining._capture_selected_candidate("test", "factor", {"window": 20}, windows, data,
                                                   {"span": ["2025-01-02", "2025-01-09"]})
@@ -105,6 +106,7 @@ def test_run_mining_opt_in_captures_only_selected_and_archives_in_memory(tmp_pat
             if fail_capture:
                 raise RuntimeError("Selected raw export failed")
         return backtest
+    engine.calculation_version = "test"
     monkeypatch.setattr(betalens.backtest, "BacktestBase", engine)
     parameters = {"version": 1, "factor_class": "test", "factors": {"MOMENTUM": {
         "module": module.__name__, "execution_mode": "precomputed",

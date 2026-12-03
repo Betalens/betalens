@@ -1,4 +1,4 @@
-"""Read-only HTTP views over an existing experiment archive."""
+"""Read-only experiment views and separately stored user favorites."""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
@@ -16,7 +16,9 @@ from betalens.analyst.chart_resources import ResourceCache, SourceRef, FileSourc
 
 from .models import ArchiveError, MissingArtifactError, json_value
 from .store import ExperimentStore
+from .index import ArchiveIndex, run_time
 from .catalog import factor_catalog, factor_history
+from .favorites import Favorites, parameter_group_id
 from .presentation import ArchiveViews
 
 
@@ -73,6 +75,8 @@ def create_app(path):
     async def lifespan(app):
         with ExperimentStore(path, readonly=True) as store:
             app.state.store = store
+            app.state.index = ArchiveIndex(store)
+            app.state.favorites = Favorites(app.state.index)
             app.state.views = ArchiveViews(store)
             app.state.charts = ResourceCache()
             try:
@@ -92,32 +96,53 @@ def create_app(path):
         return JSONResponse(status_code=404 if isinstance(exc, MissingArtifactError) else 400, content={"detail": str(exc)})
 
     @app.get("/api/health")
-    def health():
-        return {"status": "ok", "readonly": True}
+    def health(request: Request):
+        return {"status": "ok", "readonly": True, "list_storage": "sqlite", "detail_storage": "lmdb", "favorites_storage": "sqlite"}
+
+    @app.get("/api/favorites")
+    def favorites(request: Request, kind: str = "", tag: str = ""):
+        return request.app.state.favorites.list(kind=kind, tag=tag)
+
+    @app.put("/api/favorites")
+    def save_favorite(request: Request, data: dict):
+        return request.app.state.favorites.save(data)
+
+    @app.patch("/api/favorites/{identity}")
+    def edit_favorite(request: Request, identity: str, data: dict):
+        return request.app.state.favorites.update(identity, data)
+
+    @app.delete("/api/favorites/{identity}", status_code=204)
+    def delete_favorite(request: Request, identity: str):
+        request.app.state.favorites.delete(identity)
+        return Response(status_code=204)
+
+    @app.get("/api/favorites/{identity}/records")
+    def favorite_records(request: Request, identity: str, page: int = 1, page_size: int = 200):
+        return request.app.state.favorites.records(identity, page=page, page_size=page_size)
 
     @app.get("/api/factors")
     def factors(request: Request, search: str = ""):
-        return request.app.state.store.factors(search=search)
+        return request.app.state.index.factors(search=search)
 
     @app.get("/api/factors/{factor_id}")
     def factor(request: Request, factor_id: str):
-        return request.app.state.store.get_factor(factor_id)
+        return request.app.state.index.get_factor(factor_id)
 
     @app.get("/api/catalog")
     def catalog(request: Request, basis: str = "latest_full", search: str = "", category: str = "",
                 strategy_type: str = "", entry_type: str = "", frequency: str = "", universe: str = "",
-                metrics: str = "", sort_by: str = "name", descending: bool = False, page: int = 1, page_size: int = 50):
-        return factor_catalog(request.app.state.store, basis=basis, search=search, category=category,
+                metrics: str = "", sort_by: str = "latest_run_at", descending: bool = True, page: int = 1, page_size: int = 50, filters: str = ""):
+        return factor_catalog(request.app.state.index, basis=basis, search=search, category=category,
             strategy_type=strategy_type, entry_type=entry_type, frequency=frequency, universe=universe,
-            metrics=_json_object(metrics), sort_by=sort_by, descending=descending, page=page, page_size=page_size)
+            metrics=_json_object(metrics), sort_by=sort_by, descending=descending, page=page, page_size=page_size, filters=_json_object(filters))
 
     @app.get("/api/factors/{factor_id}/history")
     def history(request: Request, factor_id: str, page: int = 1, page_size: int = 200):
-        return factor_history(request.app.state.store, factor_id, page=page, page_size=page_size)
+        return factor_history(request.app.state.index, factor_id, page=page, page_size=page_size)
 
     @app.get("/api/batches")
     def batches(request: Request):
-        return request.app.state.store.batches()
+        return request.app.state.index.batches()
 
     @app.get("/api/batches/{batch_id}")
     def batch(request: Request, batch_id: str):
@@ -128,15 +153,17 @@ def create_app(path):
                     kind: str | None = None, parameters: str = "", config: str = "", metrics: str = "",
                     tags: str = "", has_raw: bool | None = None, start: str | None = None,
                     end: str | None = None, search: str = "", page: int = 1, page_size: int = 50,
-                    sort_by: str = "created_at", descending: bool = True):
-        return request.app.state.store.query(factor_id=factor_id, batch_id=batch_id, kind=kind,
+                    sort_by: str = "run_at", descending: bool = True):
+        return request.app.state.index.query(factor_id=factor_id, batch_id=batch_id, kind=kind,
             parameters=_json_object(parameters), config=_json_object(config), metrics=_json_object(metrics),
             tags=[s.strip() for s in tags.split(",") if s.strip()], has_raw=has_raw, start=start, end=end,
-            search=search, page=page, page_size=page_size, sort_by=sort_by or "created_at", descending=descending)
+            search=search, page=page, page_size=page_size, sort_by=sort_by or "run_at", descending=descending)
 
     @app.get("/api/experiments/{experiment_id}")
     def experiment(request: Request, experiment_id: str):
-        return request.app.state.store.get(experiment_id)
+        doc = request.app.state.store.get(experiment_id)
+        stamp, basis = run_time(doc)
+        return {**doc, "run_at": stamp, "run_time_basis": basis, "parameter_group_id": parameter_group_id(doc)}
 
     def chart_source(request, experiment_id, scope):
         ref = SourceRef("archive", str(request.app.state.store.path), experiment_id, scope)
@@ -243,7 +270,7 @@ def create_app(path):
         result = []
         for identity in identities:
             doc = request.app.state.store.get(identity)
-            factor = request.app.state.store.get_factor(doc["factor_id"])
+            factor = request.app.state.index.get_factor(doc["factor_id"])
             nav_body = None
             if scope == "total" or scope in doc["metadata"].get("available_scopes", []):
                 _ref, source = chart_source(request, identity, scope)
